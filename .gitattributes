@@ -1,0 +1,2 @@
+# Containers and CI run on Linux: keep LF in the repository and in working copies.
+* text=auto eol=lf
