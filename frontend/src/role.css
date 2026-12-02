@@ -1,0 +1,8 @@
+.role-switch { margin-bottom: 22px; }
+.form-field { margin-top: 14px; }
+select { width: 100%; border: 1px solid #dde7e2; border-radius: 8px; padding: 9px 10px; background: #fbfdfc; color: #163247; font: inherit; }
+.secondary { width: 100%; border: 1px solid #bdd8c9; border-radius: 10px; background: #edf7f0; color: #286b4d; padding: 10px 12px; margin-top: 9px; font-size: 12px; font-weight: 800; }
+.secondary:disabled { opacity: .6; cursor: wait; }
+.match-item { display: grid; gap: 5px; border-top: 1px solid #edf1ed; padding: 13px 0; font-size: 11px; color: #718785; }
+.match-item strong { color: #213e4d; font-size: 12px; }
+.match-item .secondary { margin-top: 3px; }

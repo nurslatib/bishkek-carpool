@@ -1,0 +1,112 @@
+name: bishkek-carpool
+
+services:
+  db:
+    image: postgis/postgis:17-3.5
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-carpool}
+      POSTGRES_USER: ${POSTGRES_USER:-carpool}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-carpool_local_only}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  osrm:
+    image: ghcr.io/project-osrm/osrm-backend:v5.27.1
+    command: ["osrm-routed", "--algorithm", "ch", "--verbosity", "ERROR", "/data/kyrgyzstan-latest.osrm"]
+    volumes:
+      - ./data/osrm:/data:ro
+    ports:
+      - "127.0.0.1:${OSRM_PORT:-5000}:5000"
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/5000 &&
+          printf 'GET /route/v1/driving/74.5966,42.8746;74.6212,42.8463?overview=false HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 &&
+          IFS= read -r response <&3 && [[ "$$response" == *"200 OK"* ]]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  osrm-foot:
+    image: ghcr.io/project-osrm/osrm-backend:v5.27.1
+    command: ["osrm-routed", "--algorithm", "ch", "--verbosity", "ERROR", "/data/kyrgyzstan-foot.osrm"]
+    volumes:
+      - ./data/osrm-foot:/data:ro
+    ports:
+      - "127.0.0.1:${OSRM_FOOT_PORT:-5001}:5000"
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/5000 &&
+          printf 'GET /route/v1/foot/74.5966,42.8746;74.5980,42.8740?overview=false HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 &&
+          IFS= read -r response <&3 && [[ "$$response" == *"200 OK"* ]]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  backend:
+    build:
+      context: ./backend
+    environment:
+      APP_ENV: local
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-carpool}:${POSTGRES_PASSWORD:-carpool_local_only}@db:5432/${POSTGRES_DB:-carpool}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      JWT_SECRET: ${JWT_SECRET:-local-only-change-this-before-deployment-32}
+      ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-30}
+      MATCHING_TIME_WINDOW_MINUTES: ${MATCHING_TIME_WINDOW_MINUTES:-60}
+      MATCHING_PICKUP_RADIUS_M: ${MATCHING_PICKUP_RADIUS_M:-2000}
+      MATCHING_DROPOFF_RADIUS_M: ${MATCHING_DROPOFF_RADIUS_M:-2000}
+      MATCHING_MAX_DIRECTION_DEVIATION_DEGREES: ${MATCHING_MAX_DIRECTION_DEVIATION_DEGREES:-60}
+      MATCHING_MAX_EXTRA_DISTANCE_M: ${MATCHING_MAX_EXTRA_DISTANCE_M:-2000}
+      MATCHING_WALKING_LIMIT_SECONDS: ${MATCHING_WALKING_LIMIT_SECONDS:-600}
+      ROUTING_BASE_URL: ${ROUTING_BASE_URL:-http://osrm:5000}
+      WALKING_ROUTING_BASE_URL: ${WALKING_ROUTING_BASE_URL:-http://osrm-foot:5000}
+      ROUTING_TIMEOUT_SECONDS: ${ROUTING_TIMEOUT_SECONDS:-1.5}
+      ROUTING_MAX_CHECKS_PER_SEARCH: ${ROUTING_MAX_CHECKS_PER_SEARCH:-5}
+      ROUTING_MAX_SNAP_DISTANCE_M: ${ROUTING_MAX_SNAP_DISTANCE_M:-100}
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      osrm:
+        condition: service_healthy
+      osrm-foot:
+        condition: service_healthy
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+
+  frontend:
+    build:
+      context: ./frontend
+    environment:
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000/api/v1}
+      VITE_TILE_URL: ${VITE_TILE_URL:-https://tile.openstreetmap.org/{z}/{x}/{y}.png}
+      VITE_TILE_ATTRIBUTION: ${VITE_TILE_ATTRIBUTION:-&copy; OpenStreetMap contributors}
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-5173}:5173"
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+    depends_on:
+      backend:
+        condition: service_started
+
+volumes:
+  postgres_data:
+  frontend_node_modules:
+

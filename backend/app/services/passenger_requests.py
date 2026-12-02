@@ -1,0 +1,363 @@
+import json
+import math
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from fastapi import HTTPException, status
+from geoalchemy2 import Geography, Geometry
+from sqlalchemy import cast, func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.models.passenger_request import PassengerRequest, PassengerRequestStatus
+from app.models.trip import TripStatus
+from app.schemas.passenger_request import (
+    PassengerMatch,
+    PassengerMatchResponse,
+    PassengerRequestCreate,
+    PassengerRequestResponse,
+)
+from app.schemas.trip import Point, TripResponse
+from app.services.group_planning import Candidate, DropoffOption, plan_group
+from app.services.routing import RoutingProvider, RoutingUnavailable, road_route
+from app.services.trips import get_trip, point_wkt
+
+
+def request_projection():
+    point_geometry = Geometry(geometry_type="POINT", srid=4326)
+    return select(
+        PassengerRequest,
+        func.ST_X(cast(PassengerRequest.pickup, point_geometry)),
+        func.ST_Y(cast(PassengerRequest.pickup, point_geometry)),
+        func.ST_X(cast(PassengerRequest.dropoff, point_geometry)),
+        func.ST_Y(cast(PassengerRequest.dropoff, point_geometry)),
+    )
+
+
+def serialize_request(row: tuple) -> PassengerRequestResponse:
+    request, pickup_lon, pickup_lat, dropoff_lon, dropoff_lat = row[:5]
+    return PassengerRequestResponse(
+        id=request.id,
+        passenger_id=request.passenger_id,
+        pickup=Point(longitude=pickup_lon, latitude=pickup_lat),
+        dropoff=Point(longitude=dropoff_lon, latitude=dropoff_lat),
+        desired_departure_at=request.desired_departure_at,
+        requested_seats=request.requested_seats,
+        status=request.status,
+        created_at=request.created_at,
+    )
+
+
+def create_request(
+    db: Session, passenger_id: uuid.UUID, data: PassengerRequestCreate
+) -> PassengerRequestResponse:
+    if data.desired_departure_at <= datetime.now(UTC):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "Desired time must be in the future"
+        )
+    request = PassengerRequest(
+        passenger_id=passenger_id,
+        pickup=point_wkt(data.pickup),
+        dropoff=point_wkt(data.dropoff),
+        desired_departure_at=data.desired_departure_at,
+        requested_seats=data.requested_seats,
+        status=PassengerRequestStatus.ACTIVE,
+    )
+    db.add(request)
+    db.commit()
+    return get_request(db, request.id, passenger_id)
+
+
+def get_request(
+    db: Session, request_id: uuid.UUID, passenger_id: uuid.UUID
+) -> PassengerRequestResponse:
+    row = db.execute(
+        request_projection().where(
+            PassengerRequest.id == request_id, PassengerRequest.passenger_id == passenger_id
+        )
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Passenger request not found")
+    return serialize_request(row)
+
+
+def list_my_requests(db: Session, passenger_id: uuid.UUID) -> list[PassengerRequestResponse]:
+    rows = db.execute(
+        request_projection()
+        .where(PassengerRequest.passenger_id == passenger_id)
+        .order_by(PassengerRequest.created_at.desc(), PassengerRequest.id.desc())
+        .limit(50)
+    )
+    return [serialize_request(row) for row in rows]
+
+
+def cancel_request(
+    db: Session, request_id: uuid.UUID, passenger_id: uuid.UUID
+) -> PassengerRequestResponse:
+    request = db.scalar(
+        select(PassengerRequest)
+        .where(PassengerRequest.id == request_id, PassengerRequest.passenger_id == passenger_id)
+        .with_for_update()
+    )
+    if request is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Passenger request not found")
+    if request.status != PassengerRequestStatus.ACTIVE:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is not active")
+    request.status = PassengerRequestStatus.CANCELLED
+    db.commit()
+    return get_request(db, request_id, passenger_id)
+
+
+def _walking_options(
+    request: PassengerRequestResponse,
+    baseline_stop: Point,
+    destination: Point,
+    provider: RoutingProvider,
+    max_seconds: float,
+) -> tuple[DropoffOption, ...]:
+    options = []
+    seen = set()
+    for stop in (baseline_stop, destination, request.dropoff):
+        key = (round(stop.longitude, 6), round(stop.latitude, 6))
+        if key in seen or stop == request.pickup:
+            continue
+        seen.add(key)
+        if stop == request.dropoff:
+            duration = 0.0
+        else:
+            walking = provider.route((stop, request.dropoff))
+            if walking is None:
+                continue
+            road_route(walking)
+            duration = walking.duration_s
+        if duration <= max_seconds:
+            options.append(DropoffOption(stop, duration))
+    return tuple(options)
+
+
+def _local_side(coordinates: list[tuple[float, float]], pickup: Point) -> int:
+    """Only an unambiguous local tangent may act as a final tie-breaker."""
+    scale = math.cos(math.radians(pickup.latitude))
+    x, y = pickup.longitude * scale, pickup.latitude
+    closest: list[tuple[float, float]] = []
+    for (lon_a, lat_a), (lon_b, lat_b) in zip(coordinates, coordinates[1:], strict=False):
+        ax, ay, bx, by = lon_a * scale, lat_a, lon_b * scale, lat_b
+        dx, dy = bx - ax, by - ay
+        length = dx * dx + dy * dy
+        if length < 1e-15:
+            continue
+        fraction = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / length))
+        cross = dx * (y - ay) - dy * (x - ax)
+        distance = math.hypot(x - ax - fraction * dx, y - ay - fraction * dy)
+        closest.append((distance, cross))
+    if not closest:
+        return 0
+    closest.sort(key=lambda item: item[0])
+    # Two equally near road sections or a point on the centreline have no useful side.
+    if abs(closest[0][1]) < 1e-11 or (
+        len(closest) > 1
+        and closest[1][0] - closest[0][0] < 0.00003
+        and closest[0][1] * closest[1][1] < 0
+    ):
+        return 0
+    return 1 if closest[0][1] > 0 else -1
+
+
+def _candidate_rows(
+    db: Session,
+    line,
+    trip: TripResponse,
+    driver_id: uuid.UUID,
+    radius: int,
+    limit: int,
+    offset: int,
+    window: timedelta,
+    baseline_seconds: float,
+):
+    geography = cast(line, Geography(geometry_type="LINESTRING", srid=4326))
+    dropoff_point = cast(PassengerRequest.dropoff, Geometry(geometry_type="POINT", srid=4326))
+    # Project in metric UTM zone 43N, then transform back to WGS84 lon/lat.
+    closest = func.ST_Transform(
+        func.ST_ClosestPoint(
+            func.ST_Transform(line, 32643), func.ST_Transform(dropoff_point, 32643)
+        ),
+        4326,
+    )
+    query = (
+        request_projection()
+        .add_columns(
+            func.ST_Distance(PassengerRequest.pickup, geography),
+            func.ST_Distance(PassengerRequest.dropoff, geography),
+            func.ST_X(closest),
+            func.ST_Y(closest),
+        )
+        .where(
+            PassengerRequest.status == PassengerRequestStatus.ACTIVE,
+            PassengerRequest.passenger_id != driver_id,
+            PassengerRequest.desired_departure_at > datetime.now(UTC),
+            PassengerRequest.desired_departure_at >= trip.departure_at - window,
+            PassengerRequest.desired_departure_at
+            <= trip.departure_at
+            + timedelta(seconds=baseline_seconds, minutes=trip.max_detour_minutes)
+            + window,
+            PassengerRequest.requested_seats <= trip.offered_seats,
+            func.ST_DWithin(PassengerRequest.pickup, geography, radius),
+        )
+        .order_by(func.ST_Distance(PassengerRequest.pickup, geography), PassengerRequest.id)
+        .limit(limit)
+        .offset(offset)
+    )
+    return db.execute(query).all()
+
+
+def find_passengers(
+    db: Session,
+    trip_id: uuid.UUID,
+    driver_id: uuid.UUID,
+    provider: RoutingProvider | None,
+    walking_provider: RoutingProvider | None,
+    limit: int,
+    offset: int,
+) -> PassengerMatchResponse:
+    trip = get_trip(db, trip_id, driver_id)
+    now = datetime.now(UTC)
+    if trip.status != TripStatus.ACTIVE or trip.departure_at <= now:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Trip is not available")
+    settings = get_settings()
+    if provider is None:
+        return PassengerMatchResponse(
+            quality="preliminary", reason="router_unavailable", items=[], limit=limit, offset=offset
+        )
+    try:
+        baseline = provider.route((trip.origin, trip.destination))
+        if baseline is None:
+            return PassengerMatchResponse(
+                quality="preliminary", reason="no_route", items=[], limit=limit, offset=offset
+            )
+        baseline_route = road_route(baseline)
+        if len(baseline.legs) != 1:
+            raise RoutingUnavailable
+    except RoutingUnavailable:
+        return PassengerMatchResponse(
+            quality="preliminary", reason="router_unavailable", items=[], limit=limit, offset=offset
+        )
+    if walking_provider is None:
+        return PassengerMatchResponse(
+            quality="preliminary",
+            reason="walking_router_unavailable",
+            items=[],
+            baseline_route=baseline_route,
+            max_extra_distance_m=settings.matching_max_extra_distance_m,
+            limit=limit,
+            offset=offset,
+        )
+
+    line = func.ST_GeomFromGeoJSON(json.dumps(baseline_route.geometry.model_dump()))
+    line_geography = cast(line, Geography(geometry_type="LINESTRING", srid=4326))
+    corridor_500 = json.loads(
+        db.scalar(select(func.ST_AsGeoJSON(cast(func.ST_Buffer(line_geography, 500), Geometry))))
+    )
+    corridor_1000 = json.loads(
+        db.scalar(select(func.ST_AsGeoJSON(cast(func.ST_Buffer(line_geography, 1000), Geometry))))
+    )
+    simple_line = db.scalar(select(func.ST_IsSimple(line)))
+    window = timedelta(minutes=settings.matching_time_window_minutes)
+    candidates: list[Candidate] = []
+    processed: set[uuid.UUID] = set()
+    rejected: dict[str, int] = {}
+    try:
+        for radius in (500, 1000):
+            rows = _candidate_rows(
+                db,
+                line,
+                trip,
+                driver_id,
+                radius,
+                min(limit, 12),
+                offset,
+                window,
+                baseline.duration_s,
+            )
+            for row in rows:
+                request = serialize_request(row)
+                if request.id in processed:
+                    continue
+                processed.add(request.id)
+                nearest = Point(longitude=row[7], latitude=row[8])
+                options = _walking_options(
+                    request,
+                    nearest,
+                    trip.destination,
+                    walking_provider,
+                    settings.matching_walking_limit_seconds,
+                )
+                if not options:
+                    rejected["walking_limit_or_no_footpath"] = (
+                        rejected.get("walking_limit_or_no_footpath", 0) + 1
+                    )
+                    continue
+                side = (
+                    _local_side(baseline_route.geometry.coordinates, request.pickup)
+                    if simple_line
+                    else 0
+                )
+                candidates.append(Candidate(request, row[5], row[6], radius, options, side))
+            plan = plan_group(
+                trip,
+                baseline,
+                candidates,
+                provider,
+                settings.matching_max_extra_distance_m,
+                settings.matching_time_window_minutes,
+            )
+            if len(plan.rides) >= trip.offered_seats or radius == 1000:
+                break
+    except RoutingUnavailable:
+        return PassengerMatchResponse(
+            quality="preliminary",
+            reason="router_unavailable",
+            items=[],
+            baseline_route=baseline_route,
+            max_extra_distance_m=settings.matching_max_extra_distance_m,
+            limit=limit,
+            offset=offset,
+        )
+    rejected.update(plan.rejected)
+    final_route = road_route(plan.route)
+    items = []
+    for ride in plan.rides:
+        request = ride.candidate.request
+        pickup_eta = trip.departure_at + timedelta(seconds=ride.pickup_eta_seconds)
+        items.append(
+            PassengerMatch(
+                request=request,
+                pickup_distance_m=ride.candidate.pickup_distance_m,
+                dropoff_distance_m=ride.candidate.dropoff_distance_m,
+                quality="road_checked",
+                detour_minutes=max(0.0, (plan.route.duration_s - baseline.duration_s) / 60),
+                detour_distance_m=max(0.0, plan.route.distance_m - baseline.distance_m),
+                pickup_eta_at=pickup_eta,
+                pickup_time_difference_minutes=abs(
+                    (pickup_eta - request.desired_departure_at).total_seconds()
+                )
+                / 60,
+                driver_route=baseline_route,
+                shared_route=final_route,
+                selected_dropoff=ride.dropoff.point,
+                walking_minutes=ride.dropoff.walking_seconds / 60,
+                corridor_m=ride.candidate.corridor_m,
+            )
+        )
+    return PassengerMatchResponse(
+        quality="road_checked",
+        items=items,
+        limit=limit,
+        offset=offset,
+        baseline_route=baseline_route,
+        final_route=final_route,
+        corridor_500=corridor_500,
+        corridor_1000=corridor_1000,
+        assigned_count=len(items),
+        rejected=rejected,
+        max_extra_distance_m=settings.matching_max_extra_distance_m,
+    )
