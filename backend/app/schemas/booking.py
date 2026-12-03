@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from app.models.booking import BookingInitiator, BookingStatus
+from app.models.trip import TripStatus
 from app.schemas.trip import Point
 
 
@@ -28,6 +29,18 @@ class InvitationCreateRequest(BaseModel):
     dropoff: Point | None = None
 
 
+class BookingTrip(BaseModel):
+    """What both participants need to recognise the ride; no contacts or exact ends."""
+
+    origin_name: str
+    destination_name: str
+    departure_at: datetime
+    status: TripStatus
+    driver_name: str
+    vehicle_make_model: str
+    vehicle_color: str
+
+
 class BookingResponse(BaseModel):
     id: uuid.UUID
     trip_id: uuid.UUID
@@ -44,6 +57,8 @@ class BookingResponse(BaseModel):
     routing_checked_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    trip: BookingTrip
+    passenger_name: str
 
 
 class BookingRef(BaseModel):

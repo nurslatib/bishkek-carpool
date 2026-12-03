@@ -1,0 +1,74 @@
+import type { Booking, BookingStatus, GroupReason, Route } from '../types/api'
+
+// Kyrgyzstan has been on UTC+6 without daylight saving since 2005.
+const zone = 'Asia/Bishkek'
+const offset = '+06:00'
+
+/** A `datetime-local` value in Bishkek time, `minutesAhead` from now. */
+export function bishkekInputValue(minutesAhead = 90): string {
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).format(new Date(Date.now() + minutesAhead * 60_000)).replace(' ', 'T')
+}
+
+/** `datetime-local` value (Bishkek wall clock) → ISO instant for the API. */
+export function toIsoInstant(value: string): string {
+  const date = new Date(`${value}:00${offset}`)
+  if (Number.isNaN(date.getTime())) throw new Error('Укажите корректные дату и время.')
+  return date.toISOString()
+}
+
+export function formatTime(value: string): string {
+  return new Intl.DateTimeFormat('ru-RU', {
+    timeZone: zone, weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+  }).format(new Date(value))
+}
+
+export function formatClock(value: string): string {
+  return new Intl.DateTimeFormat('ru-RU', { timeZone: zone, hour: '2-digit', minute: '2-digit' }).format(new Date(value))
+}
+
+export function plural(count: number, one: string, few: string, many: string): string {
+  const tens = Math.abs(count) % 100
+  const units = tens % 10
+  if (tens > 10 && tens < 20) return many
+  if (units === 1) return one
+  if (units >= 2 && units <= 4) return few
+  return many
+}
+
+export const seatsText = (count: number) => `${count} ${plural(count, 'место', 'места', 'мест')}`
+export const passengersText = (count: number) => `${count} ${plural(count, 'пассажир', 'пассажира', 'пассажиров')}`
+export const minutesText = (minutes: number) => {
+  const rounded = Math.max(0, Math.round(minutes))
+  return `${rounded} мин`
+}
+export const kmText = (meters: number) => `${(meters / 1000).toFixed(1).replace('.', ',')} км`
+export const routeText = (route: Route) => `${kmText(route.distance_m)} · ${minutesText(route.duration_seconds / 60)}`
+
+export function bookingStatusText(booking: Pick<Booking, 'status' | 'initiated_by'>, viewer: 'driver' | 'passenger'): string {
+  if (booking.status === 'pending') {
+    if (viewer === 'driver') return booking.initiated_by === 'driver' ? 'Ждём ответа' : 'Просит место'
+    return booking.initiated_by === 'passenger' ? 'Ждём водителя' : 'Приглашение'
+  }
+  const labels: Record<BookingStatus, string> = {
+    pending: '', confirmed: 'Подтверждено', rejected: 'Отклонено', cancelled: 'Отменено',
+  }
+  return labels[booking.status]
+}
+
+export const groupReasonText: Record<GroupReason, string> = {
+  router_unavailable: 'дорожный маршрутизатор недоступен',
+  walking_router_unavailable: 'пешеходный маршрутизатор недоступен',
+  no_route: 'по дорогам нет маршрута',
+  confirmed_route_infeasible: 'уже подтверждённые пассажиры больше не укладываются в объезд — проверьте поездку',
+}
+
+const rejectedLabels: Record<string, string> = {
+  constraints_or_no_route: 'не укладываются в объезд, время или места',
+  search_budget: 'не успели проверить (лимит расчётов)',
+  already_assigned: 'уже подобраны в другой план',
+  walking_limit_or_no_footpath: 'слишком далеко идти от высадки',
+  fixed_infeasible: 'подтверждённые пассажиры не помещаются',
+}
+export const rejectedText = (reason: string) => rejectedLabels[reason] || reason

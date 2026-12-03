@@ -5,13 +5,20 @@ from fastapi import HTTPException, status
 from geoalchemy2 import Geometry
 from sqlalchemy import and_, cast, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
 from app.models.booking import Booking, BookingInitiator, BookingStatus
 from app.models.passenger_request import PassengerRequest, PassengerRequestStatus
 from app.models.trip import Trip, TripStatus
-from app.schemas.booking import BookingCreateRequest, BookingResponse, InvitationCreateRequest
+from app.models.user import User
+from app.models.vehicle import Vehicle
+from app.schemas.booking import (
+    BookingCreateRequest,
+    BookingResponse,
+    BookingTrip,
+    InvitationCreateRequest,
+)
 from app.schemas.trip import Point
 from app.services.group_planning import BookedRide
 from app.services.matching import preliminary_route_conditions
@@ -30,18 +37,49 @@ TRIP_CHANGED = "Confirmed passengers of the trip changed meanwhile; retry"
 
 
 def booking_projection():
+    """Booking with its trip summary; ``Trip`` is joined for callers' filters."""
     point_geometry = Geometry(geometry_type="POINT", srid=4326)
-    return select(
-        Booking,
-        func.ST_X(cast(Booking.pickup, point_geometry)),
-        func.ST_Y(cast(Booking.pickup, point_geometry)),
-        func.ST_X(cast(Booking.dropoff, point_geometry)),
-        func.ST_Y(cast(Booking.dropoff, point_geometry)),
+    driver = aliased(User)
+    passenger = aliased(User)
+    return (
+        select(
+            Booking,
+            func.ST_X(cast(Booking.pickup, point_geometry)),
+            func.ST_Y(cast(Booking.pickup, point_geometry)),
+            func.ST_X(cast(Booking.dropoff, point_geometry)),
+            func.ST_Y(cast(Booking.dropoff, point_geometry)),
+            Trip.origin_name,
+            Trip.destination_name,
+            Trip.departure_at,
+            Trip.status,
+            driver.name,
+            Vehicle.make_model,
+            Vehicle.color,
+            passenger.name,
+        )
+        .join(Trip, Booking.trip_id == Trip.id)
+        .join(driver, Trip.driver_id == driver.id)
+        .join(Vehicle, Trip.vehicle_id == Vehicle.id)
+        .join(passenger, Booking.passenger_id == passenger.id)
     )
 
 
 def serialize_booking(row: tuple) -> BookingResponse:
-    booking, pickup_lon, pickup_lat, dropoff_lon, dropoff_lat = row
+    (
+        booking,
+        pickup_lon,
+        pickup_lat,
+        dropoff_lon,
+        dropoff_lat,
+        origin_name,
+        destination_name,
+        departure_at,
+        trip_status,
+        driver_name,
+        make_model,
+        color,
+        passenger_name,
+    ) = row
     return BookingResponse(
         id=booking.id,
         trip_id=booking.trip_id,
@@ -58,14 +96,22 @@ def serialize_booking(row: tuple) -> BookingResponse:
         routing_checked_at=booking.routing_checked_at,
         created_at=booking.created_at,
         updated_at=booking.updated_at,
+        trip=BookingTrip(
+            origin_name=origin_name,
+            destination_name=destination_name,
+            departure_at=departure_at,
+            status=trip_status,
+            driver_name=driver_name,
+            vehicle_make_model=make_model,
+            vehicle_color=color,
+        ),
+        passenger_name=passenger_name,
     )
 
 
 def get_booking(db: Session, booking_id: uuid.UUID, user_id: uuid.UUID) -> BookingResponse:
     row = db.execute(
-        booking_projection()
-        .join(Trip, Booking.trip_id == Trip.id)
-        .where(
+        booking_projection().where(
             Booking.id == booking_id,
             or_(Booking.passenger_id == user_id, Trip.driver_id == user_id),
         )
@@ -91,11 +137,7 @@ def list_my_bookings(
 def list_incoming_bookings(
     db: Session, driver_id: uuid.UUID, limit: int, offset: int, trip_id: uuid.UUID | None
 ) -> list[BookingResponse]:
-    query = (
-        booking_projection()
-        .join(Trip, Booking.trip_id == Trip.id)
-        .where(Trip.driver_id == driver_id)
-    )
+    query = booking_projection().where(Trip.driver_id == driver_id)
     if trip_id is not None:
         query = query.where(Trip.id == trip_id)
     rows = db.execute(

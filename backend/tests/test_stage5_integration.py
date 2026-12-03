@@ -350,6 +350,14 @@ def test_booking_lifecycle_access_and_search_availability(db_client: TestClient)
     assert first.json()["status"] == "pending"
     assert first.json()["pickup"] == pickup
     assert datetime.fromisoformat(first.json()["created_at"]).utcoffset() is not None
+    summary = first.json()["trip"]
+    assert summary["origin_name"] == "Start" and summary["destination_name"] == "End"
+    assert summary["status"] == "active"
+    assert datetime.fromisoformat(summary["departure_at"]) == departure
+    assert summary["driver_name"] == "Тестовый пользователь"
+    assert (summary["vehicle_make_model"], summary["vehicle_color"]) == ("Toyota Prius", "White")
+    assert first.json()["passenger_name"] == "Тестовый пользователь"
+    assert "email" not in summary and "email" not in first.json()
     assert (
         db_client.post("/api/v1/bookings", headers=first_headers, json=request).status_code == 409
     )
