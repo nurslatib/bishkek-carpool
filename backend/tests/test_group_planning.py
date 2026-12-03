@@ -2,6 +2,7 @@
 
 import random
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -10,7 +11,13 @@ from app.models.passenger_request import PassengerRequestStatus
 from app.models.trip import TripStatus
 from app.schemas.passenger_request import PassengerRequestResponse
 from app.schemas.trip import Point, RouteGeometry, TripResponse
-from app.services.group_planning import Candidate, DropoffOption, plan_group
+from app.services.group_planning import (
+    BookedRide,
+    Candidate,
+    DropoffOption,
+    fixed_candidate,
+    plan_group,
+)
 from app.services.passenger_requests import _local_side, _walking_options
 from app.services.routing import RouteLeg, RouteMetrics, RoutingUnavailable
 
@@ -142,6 +149,72 @@ def test_router_failure_never_certifies_partial_group() -> None:
 
     with pytest.raises(RoutingUnavailable):
         plan_group(driver, baseline, [candidate(driver, 2, 8)], FailingProvider(), 2000, 10)
+
+
+def booked(
+    driver: TripResponse, x1: float, x2: float, y: float | None = None, seats: int = 1
+) -> BookedRide:
+    offset = driver.origin.latitude if y is None else y
+    return BookedRide(
+        id=uuid.uuid4(),
+        pickup=Point(longitude=x1, latitude=offset),
+        dropoff=Point(longitude=x2, latitude=offset),
+        requested_seats=seats,
+    )
+
+
+def test_fixed_riders_stay_in_route_and_keep_their_seats() -> None:
+    driver = trip(seats=2)
+    provider = GridProvider()
+    baseline = provider.route((driver.origin, driver.destination))
+    accepted = booked(driver, 2, 8)
+    too_big = candidate(driver, 3, 7, seats=2)
+    fits = candidate(driver, 4, 6)
+    plan = plan_group(
+        driver,
+        baseline,
+        [too_big, fits],
+        provider,
+        2000,
+        10,
+        fixed=[fixed_candidate(accepted)],
+    )
+    assert plan.fixed_ok
+    assert {ride.candidate.request.id for ride in plan.rides} == {accepted.id, fits.request.id}
+    assert plan.rejected == {"constraints_or_no_route": 1}
+
+
+def test_fixed_rider_that_no_longer_fits_invalidates_plan() -> None:
+    driver = trip()
+    provider = GridProvider()
+    baseline = provider.route((driver.origin, driver.destination))
+    off_route = booked(driver, 5, 6, y=3)  # +6 km against the 2 km limit.
+    plan = plan_group(
+        driver,
+        baseline,
+        [candidate(driver, 2, 8)],
+        provider,
+        2000,
+        10,
+        fixed=[fixed_candidate(off_route)],
+    )
+    assert not plan.fixed_ok
+    assert plan.rejected == {"fixed_infeasible": 1}
+    assert not plan.rides
+
+
+def test_fixed_rider_pickup_window_applies_only_with_known_time() -> None:
+    driver = trip()
+    provider = GridProvider()
+    baseline = provider.route((driver.origin, driver.destination))
+    late = booked(driver, 9, 9.5)  # Pickup 9 minutes after departure.
+    plan = plan_group(driver, baseline, [], provider, 2000, 1, fixed=[fixed_candidate(late)])
+    assert plan.fixed_ok
+    assert [ride.candidate.request.id for ride in plan.rides] == [late.id]
+    timed = replace(late, desired_departure_at=driver.departure_at)
+    assert not plan_group(
+        driver, baseline, [], provider, 2000, 1, fixed=[fixed_candidate(timed)]
+    ).fixed_ok
 
 
 def test_walking_options_require_foot_route_within_limit() -> None:

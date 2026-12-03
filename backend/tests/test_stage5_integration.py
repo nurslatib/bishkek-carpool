@@ -476,7 +476,7 @@ def test_booking_rejection_allows_new_request(db_client: TestClient) -> None:
     )
 
 
-def test_parallel_confirmations_allow_only_one_booking() -> None:
+def test_parallel_confirmations_never_exceed_trip_seats() -> None:
     if os.getenv("RUN_DB_TESTS") != "1":
         pytest.skip("PostgreSQL/PostGIS integration tests are disabled")
     if not engine.url.database.endswith("_test"):
@@ -543,7 +543,7 @@ def test_parallel_confirmations_allow_only_one_booking() -> None:
         with Session(engine) as db:
             barrier.wait(timeout=10)
             try:
-                confirm_booking(db, booking_id, driver_id)
+                confirm_booking(db, booking_id, driver_id, None)
             except HTTPException as exc:
                 return exc.status_code
             return 200
@@ -564,6 +564,8 @@ def test_parallel_confirmations_allow_only_one_booking() -> None:
                     Booking.trip_id == trip_id, Booking.status == BookingStatus.PENDING
                 )
             )
+            # Bypassing the service: the bookings_trip_capacity trigger still refuses
+            # 2 + 2 confirmed seats on a 2-seat trip.
             pending.status = BookingStatus.CONFIRMED
             with pytest.raises(IntegrityError):
                 db.commit()
@@ -1003,3 +1005,308 @@ def test_live_osrm_driver_matches_passenger_request(db_client: TestClient) -> No
     assert [item["request"]["id"] for item in found.json()["items"]] == [request.json()["id"]]
     assert found.json()["items"][0]["quality"] == "road_checked"
     assert found.json()["items"][0]["shared_route"]["geometry"]["coordinates"]
+
+
+class LinearCarProvider:
+    """Straight test roads: metres and seconds grow with coordinate differences."""
+
+    def route(self, points: tuple[Point, ...]) -> RouteMetrics:
+        legs = tuple(
+            RouteLeg(
+                (abs(b.longitude - a.longitude) + abs(b.latitude - a.latitude)) * 100000,
+                (abs(b.longitude - a.longitude) + abs(b.latitude - a.latitude)) * 12000,
+            )
+            for a, b in zip(points, points[1:], strict=False)
+        )
+        return RouteMetrics(
+            sum(leg.distance_m for leg in legs),
+            sum(leg.duration_s for leg in legs),
+            legs,
+            RouteGeometry(coordinates=[(p.longitude, p.latitude) for p in points]),
+        )
+
+
+class NoFootProvider:
+    def route(self, points: tuple[Point, ...]) -> None:
+        return None
+
+
+class ShortWalkProvider:
+    def route(self, points: tuple[Point, ...]) -> RouteMetrics:
+        return RouteMetrics(
+            80,
+            120,
+            (RouteLeg(80, 120),),
+            RouteGeometry(coordinates=[(p.longitude, p.latitude) for p in points]),
+        )
+
+
+def create_trip(
+    client: TestClient,
+    headers: dict[str, str],
+    *,
+    seats: int,
+    origin: dict,
+    destination: dict,
+    departure: datetime,
+    max_detour_minutes: int = 10,
+) -> str:
+    vehicle = client.post(
+        "/api/v1/vehicles",
+        headers=headers,
+        json={"make_model": "Toyota Prius", "color": "White", "passenger_seats": seats},
+    )
+    assert vehicle.status_code == 201, vehicle.text
+    trip = client.post(
+        "/api/v1/trips",
+        headers=headers,
+        json={
+            "vehicle_id": vehicle.json()["id"],
+            "origin": origin,
+            "destination": destination,
+            "origin_name": "Start",
+            "destination_name": "End",
+            "departure_at": departure.isoformat(),
+            "offered_seats": seats,
+            "max_detour_minutes": max_detour_minutes,
+        },
+    )
+    assert trip.status_code == 201, trip.text
+    return trip.json()["id"]
+
+
+def test_trip_takes_several_confirmed_passengers_up_to_its_seats(db_client: TestClient) -> None:
+    _, driver = register_and_login(db_client, "seats-driver@example.com")
+    passengers = [
+        register_and_login(db_client, f"seats-passenger-{index}@example.com")[1]
+        for index in range(4)
+    ]
+    departure = datetime.now(ZoneInfo("Asia/Bishkek")) + timedelta(days=1)
+    start = {"longitude": 74.6, "latitude": 42.87}
+    end = {"longitude": 74.61, "latitude": 42.87}
+    trip_id = create_trip(
+        db_client, driver, seats=3, origin=start, destination=end, departure=departure
+    )
+
+    def book(headers: dict[str, str], seats: int):
+        return db_client.post(
+            "/api/v1/bookings",
+            headers=headers,
+            json={"trip_id": trip_id, "pickup": start, "dropoff": end, "requested_seats": seats},
+        )
+
+    def confirm(booking_id: str):
+        return db_client.post(f"/api/v1/bookings/{booking_id}/confirm", headers=driver)
+
+    def search(seats: int) -> list[dict]:
+        return db_client.post(
+            "/api/v1/trips/search",
+            headers=passengers[3],
+            json={
+                "pickup": start,
+                "dropoff": end,
+                "desired_departure_at": departure.isoformat(),
+                "requested_seats": seats,
+            },
+        ).json()["items"]
+
+    first, second, pair = book(passengers[0], 1), book(passengers[1], 1), book(passengers[2], 2)
+    for response in (first, second, pair):
+        assert response.status_code == 201, response.text
+        assert response.json()["initiated_by"] == "passenger"
+        assert response.json()["passenger_request_id"] is None
+    assert confirm(first.json()["id"]).json()["status"] == "confirmed"
+    assert confirm(second.json()["id"]).json()["status"] == "confirmed"
+    assert confirm(pair.json()["id"]).status_code == 409  # 2 + 2 seats > 3
+
+    assert [item["trip"]["id"] for item in search(1)] == [trip_id]
+    assert search(2) == []
+    assert book(passengers[3], 2).status_code == 409
+
+    cancelled = db_client.post(
+        f"/api/v1/bookings/{first.json()['id']}/cancel", headers=passengers[0]
+    )
+    assert cancelled.status_code == 200
+    assert confirm(pair.json()["id"]).json()["status"] == "confirmed"
+    incoming = db_client.get(f"/api/v1/bookings/incoming?trip_id={trip_id}", headers=driver)
+    assert sorted(
+        booking["requested_seats"]
+        for booking in incoming.json()
+        if booking["status"] == "confirmed"
+    ) == [1, 2]
+
+
+def test_driver_invitation_is_decided_by_the_passenger(db_client: TestClient) -> None:
+    _, first_driver = register_and_login(db_client, "invite-driver-1@example.com")
+    _, second_driver = register_and_login(db_client, "invite-driver-2@example.com")
+    passenger_user, passenger = register_and_login(db_client, "invite-passenger@example.com")
+    departure = datetime.now(ZoneInfo("Asia/Bishkek")) + timedelta(days=3)
+    route = {
+        "origin": {"longitude": 74.57, "latitude": 42.87},
+        "destination": {"longitude": 74.64, "latitude": 42.87},
+        "departure": departure,
+    }
+    first_trip = create_trip(db_client, first_driver, seats=2, **route)
+    second_trip = create_trip(db_client, second_driver, seats=2, **route)
+    request = db_client.post(
+        "/api/v1/passenger-requests",
+        headers=passenger,
+        json={
+            "pickup": {"longitude": 74.595, "latitude": 42.87},
+            "dropoff": {"longitude": 74.61, "latitude": 42.87},
+            "desired_departure_at": (departure + timedelta(minutes=5)).isoformat(),
+        },
+    ).json()
+
+    def invite(trip_id: str, headers: dict[str, str], **extra):
+        return db_client.post(
+            f"/api/v1/trips/{trip_id}/invitations",
+            headers=headers,
+            json={"passenger_request_id": request["id"], **extra},
+        )
+
+    def proposal(trip_id: str, headers: dict[str, str]) -> dict:
+        response = db_client.get(f"/api/v1/trips/{trip_id}/passengers", headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def booking_status(booking_id: str) -> str:
+        return db_client.get(f"/api/v1/bookings/{booking_id}", headers=passenger).json()["status"]
+
+    # An invitation is a road-checked offer: no router, no invitation.
+    app.dependency_overrides[get_routing_provider] = lambda: None
+    assert invite(first_trip, first_driver).status_code == 503
+
+    app.dependency_overrides[get_routing_provider] = LinearCarProvider
+    app.dependency_overrides[get_walking_provider] = NoFootProvider
+    found = proposal(first_trip, first_driver)
+    assert [item["request"]["id"] for item in found["items"]] == [request["id"]]
+    assert found["items"][0]["booking"] is None
+    assert invite(first_trip, passenger).status_code == 404  # Not the passenger's trip.
+    far_dropoff = {"longitude": 74.62, "latitude": 42.87}
+    assert invite(first_trip, first_driver, dropoff=far_dropoff).status_code == 422
+
+    invitation = invite(first_trip, first_driver)
+    assert invitation.status_code == 201, invitation.text
+    invited = invitation.json()
+    assert invited["initiated_by"] == "driver"
+    assert invited["passenger_request_id"] == request["id"]
+    assert invited["passenger_id"] == passenger_user["id"]
+    assert invited["status"] == "pending"
+    assert invited["route_quality"] == "road_checked"
+    assert invite(first_trip, first_driver).status_code == 409
+    assert proposal(first_trip, first_driver)["items"][0]["booking"] == {
+        "id": invited["id"],
+        "status": "pending",
+        "initiated_by": "driver",
+    }
+    # Whoever created a booking does not decide on it.
+    assert (
+        db_client.post(
+            f"/api/v1/bookings/{invited['id']}/confirm", headers=first_driver
+        ).status_code
+        == 404
+    )
+    mine = db_client.get("/api/v1/bookings/me", headers=passenger).json()
+    assert invited["id"] in [booking["id"] for booking in mine]
+
+    app.dependency_overrides[get_walking_provider] = ShortWalkProvider
+    competing = invite(second_trip, second_driver, dropoff=far_dropoff)
+    assert competing.status_code == 201, competing.text
+    assert competing.json()["dropoff"] == far_dropoff
+
+    accepted = db_client.post(f"/api/v1/bookings/{invited['id']}/confirm", headers=passenger)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["status"] == "confirmed"
+    # The request is matched: other invitations are withdrawn and hidden from drivers.
+    assert booking_status(competing.json()["id"]) == "cancelled"
+    assert invite(second_trip, second_driver).status_code == 409
+    assert request["id"] not in [
+        item["request"]["id"] for item in proposal(second_trip, second_driver)["items"]
+    ]
+    planned = proposal(first_trip, first_driver)
+    assert planned["confirmed_count"] == 1
+    assert planned["items"] == []
+    assert [74.595, 42.87] in planned["final_route"]["geometry"]["coordinates"]
+
+    # Cancelling the ride frees the request; cancelling the request withdraws invitations.
+    assert (
+        db_client.post(f"/api/v1/bookings/{invited['id']}/cancel", headers=passenger).status_code
+        == 200
+    )
+    again = invite(second_trip, second_driver)
+    assert again.status_code == 201, again.text
+    assert (
+        db_client.post(
+            f"/api/v1/passenger-requests/{request['id']}/cancel", headers=passenger
+        ).status_code
+        == 200
+    )
+    assert booking_status(again.json()["id"]) == "cancelled"
+
+
+def test_next_confirmation_checks_route_through_all_confirmed_passengers(
+    db_client: TestClient,
+) -> None:
+    _, driver = register_and_login(db_client, "combined-driver@example.com")
+    passengers = [
+        register_and_login(db_client, f"combined-passenger-{index}@example.com")[1]
+        for index in range(2)
+    ]
+    departure = datetime.now(ZoneInfo("Asia/Bishkek")) + timedelta(days=2)
+    trip_id = create_trip(
+        db_client,
+        driver,
+        seats=2,
+        origin={"longitude": 74.57, "latitude": 42.87},
+        destination={"longitude": 74.64, "latitude": 42.87},
+        departure=departure,
+        max_detour_minutes=10,
+    )
+
+    class StopPenaltyProvider:
+        """A 1 km, 10 minute trip; every intermediate stop adds 3 minutes and 50 m."""
+
+        def route(self, points: tuple[Point, ...]) -> RouteMetrics:
+            stops = len(points) - 2
+            count = len(points) - 1
+            distance, duration = 1000 + 50 * stops, 600 + 180 * stops
+            return RouteMetrics(
+                distance,
+                duration,
+                tuple(RouteLeg(distance / count, duration / count) for _ in range(count)),
+                RouteGeometry(coordinates=[(p.longitude, p.latitude) for p in points]),
+            )
+
+    class UnavailableProvider:
+        def route(self, points: tuple[Point, ...]) -> RouteMetrics:
+            raise RoutingUnavailable
+
+    app.dependency_overrides[get_routing_provider] = StopPenaltyProvider
+    bookings = []
+    for index, headers in enumerate(passengers):
+        response = db_client.post(
+            "/api/v1/bookings",
+            headers=headers,
+            json={
+                "trip_id": trip_id,
+                "pickup": {"longitude": 74.59 + index / 100, "latitude": 42.87},
+                "dropoff": {"longitude": 74.62, "latitude": 42.87},
+            },
+        )
+        # Alone, each passenger costs 6 minutes of the 10 allowed.
+        assert response.status_code == 201, response.text
+        assert response.json()["detour_minutes"] == 6
+        bookings.append(response.json()["id"])
+
+    def confirm(booking_id: str):
+        return db_client.post(f"/api/v1/bookings/{booking_id}/confirm", headers=driver)
+
+    assert confirm(bookings[0]).status_code == 200
+    # Together they would cost 12 minutes.
+    assert confirm(bookings[1]).status_code == 409
+    app.dependency_overrides[get_routing_provider] = UnavailableProvider
+    assert confirm(bookings[1]).status_code == 503
+    # Without a configured router only seats are checked, as for the first booking.
+    app.dependency_overrides[get_routing_provider] = lambda: None
+    assert confirm(bookings[1]).json()["status"] == "confirmed"

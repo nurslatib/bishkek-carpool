@@ -62,13 +62,18 @@ def get_one(
     return get_booking(db, booking_id, user.id)
 
 
-@router.post("/{booking_id}/confirm", response_model=BookingResponse)
+@router.post(
+    "/{booking_id}/confirm",
+    response_model=BookingResponse,
+    summary="Подтвердить бронь: водитель — заявку пассажира, пассажир — приглашение",
+)
 def confirm(
     booking_id: uuid.UUID,
     db: Annotated[Session, Depends(get_db)],
     user: Annotated[User, Depends(get_current_user)],
+    provider: Annotated[RoutingProvider | None, Depends(get_routing_provider)],
 ) -> BookingResponse:
-    return confirm_booking(db, booking_id, user.id)
+    return confirm_booking(db, booking_id, user.id, provider)
 
 
 @router.post("/{booking_id}/reject", response_model=BookingResponse)

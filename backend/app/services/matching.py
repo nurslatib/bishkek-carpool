@@ -4,14 +4,14 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
 from geoalchemy2 import Geography
-from sqlalchemy import and_, cast, func, select
+from sqlalchemy import and_, cast, func
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.models.booking import Booking, BookingStatus
 from app.models.trip import Trip, TripStatus
 from app.schemas.trip import Point, TripSearchMatch, TripSearchRequest, TripSearchResponse
 from app.services.routing import RoutingProvider, RoutingUnavailable, assess_route, road_route
+from app.services.trip_plan import confirmed_seats
 from app.services.trips import serialize_trip, trip_projection
 
 
@@ -35,14 +35,6 @@ def preliminary_route_conditions(pickup: Point, dropoff: Point):
         func.ST_DWithin(Trip.destination, dropoff_geography, settings.matching_dropoff_radius_m),
         direction_similarity
         >= math.cos(math.radians(settings.matching_max_direction_deviation_degrees)),
-    )
-
-
-def confirmed_booking_exists():
-    return (
-        select(Booking.id)
-        .where(Booking.trip_id == Trip.id, Booking.status == BookingStatus.CONFIRMED)
-        .exists()
     )
 
 
@@ -86,9 +78,8 @@ def search_trips(
                     if provider is None
                     else ()
                 ),
-                Trip.offered_seats >= data.requested_seats,
+                Trip.offered_seats - confirmed_seats() >= data.requested_seats,
                 *((endpoint_compatible,) if provider is None else ()),
-                ~confirmed_booking_exists(),
             )
             .order_by(departure_difference, pickup_distance + dropoff_distance, Trip.id)
             .limit(limit)

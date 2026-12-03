@@ -17,7 +17,21 @@ class BookingStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class BookingInitiator(StrEnum):
+    """Who created the booking; the other participant confirms or rejects it."""
+
+    PASSENGER = "passenger"
+    DRIVER = "driver"
+
+
 class Booking(Base):
+    """A seat request on a trip.
+
+    Confirmed seats of a trip never exceed ``trips.offered_seats``: besides the service
+    check under the trip row lock, the ``bookings_trip_capacity`` trigger (migration
+    ``20261202_0006``) enforces it in PostgreSQL.
+    """
+
     __tablename__ = "bookings"
     __table_args__ = (
         CheckConstraint("requested_seats BETWEEN 1 AND 8", name="booking_seats_1_8"),
@@ -35,6 +49,11 @@ class Booking(Base):
             "detour_distance_m >= 0 AND routing_checked_at IS NOT NULL)",
             name="booking_route_check_consistent",
         ),
+        CheckConstraint("initiated_by IN ('passenger', 'driver')", name="booking_initiator_valid"),
+        CheckConstraint(
+            "initiated_by = 'passenger' OR passenger_request_id IS NOT NULL",
+            name="booking_invitation_has_request",
+        ),
         Index(
             "uq_bookings_active_passenger_trip",
             "trip_id",
@@ -43,11 +62,12 @@ class Booking(Base):
             postgresql_where=text("status IN ('pending', 'confirmed')"),
         ),
         Index(
-            "uq_bookings_one_confirmed_per_trip",
-            "trip_id",
+            "uq_bookings_one_confirmed_per_request",
+            "passenger_request_id",
             unique=True,
             postgresql_where=text("status = 'confirmed'"),
         ),
+        Index("ix_bookings_passenger_request_id", "passenger_request_id"),
         Index("ix_bookings_passenger_created", "passenger_id", "created_at"),
     )
 
@@ -66,6 +86,21 @@ class Booking(Base):
     )
     requested_seats: Mapped[int] = mapped_column(nullable=False)
     status: Mapped[str] = mapped_column(String(16), default=BookingStatus.PENDING, nullable=False)
+    initiated_by: Mapped[str] = mapped_column(
+        String(16),
+        default=BookingInitiator.PASSENGER,
+        server_default=BookingInitiator.PASSENGER.value,
+        nullable=False,
+    )
+    passenger_request_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "passenger_requests.id",
+            ondelete="RESTRICT",
+            name="bookings_passenger_request_id_fkey",
+        ),
+        nullable=True,
+    )
     route_quality: Mapped[str] = mapped_column(
         String(16), default="preliminary", server_default="preliminary", nullable=False
     )

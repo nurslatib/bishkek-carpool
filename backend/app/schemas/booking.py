@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.models.booking import BookingStatus
+from app.models.booking import BookingInitiator, BookingStatus
 from app.schemas.trip import Point
 
 
@@ -21,10 +21,19 @@ class BookingCreateRequest(BaseModel):
         return self
 
 
+class InvitationCreateRequest(BaseModel):
+    passenger_request_id: uuid.UUID
+    # A stop on the driver's route from the group proposal; the passenger walks from
+    # it to their own dropoff. Defaults to the passenger's exact dropoff.
+    dropoff: Point | None = None
+
+
 class BookingResponse(BaseModel):
     id: uuid.UUID
     trip_id: uuid.UUID
     passenger_id: uuid.UUID
+    passenger_request_id: uuid.UUID | None
+    initiated_by: BookingInitiator
     pickup: Point
     dropoff: Point
     requested_seats: int
@@ -35,3 +44,11 @@ class BookingResponse(BaseModel):
     routing_checked_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+
+class BookingRef(BaseModel):
+    """An active booking of a passenger on the driver's trip."""
+
+    id: uuid.UUID
+    status: BookingStatus
+    initiated_by: BookingInitiator

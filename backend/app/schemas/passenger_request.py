@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from app.models.passenger_request import PassengerRequestStatus
+from app.schemas.booking import BookingRef
 from app.schemas.trip import Point, RoadRoute
 
 
@@ -47,6 +48,8 @@ class PassengerMatch(BaseModel):
     selected_dropoff: Point | None = None
     walking_minutes: float | None = None
     corridor_m: int | None = None
+    # The passenger's active booking or invitation on this trip, if any.
+    booking: BookingRef | None = None
 
 
 class PassengerMatchResponse(BaseModel):
@@ -54,7 +57,17 @@ class PassengerMatchResponse(BaseModel):
     items: list[PassengerMatch]
     limit: int
     offset: int
-    reason: Literal["router_unavailable", "walking_router_unavailable", "no_route"] | None = None
+    reason: (
+        Literal[
+            "router_unavailable",
+            "walking_router_unavailable",
+            "no_route",
+            "confirmed_route_infeasible",
+        ]
+        | None
+    ) = None
+    # Passengers already confirmed on the trip; their stops are part of final_route.
+    confirmed_count: int = 0
     baseline_route: RoadRoute | None = None
     final_route: RoadRoute | None = None
     corridor_500: dict | None = None

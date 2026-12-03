@@ -3,16 +3,30 @@ from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
 from geoalchemy2 import Geometry
-from sqlalchemy import cast, func, or_, select
+from sqlalchemy import and_, cast, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.booking import Booking, BookingStatus
+from app.core.config import get_settings
+from app.models.booking import Booking, BookingInitiator, BookingStatus
+from app.models.passenger_request import PassengerRequest, PassengerRequestStatus
 from app.models.trip import Trip, TripStatus
-from app.schemas.booking import BookingCreateRequest, BookingResponse
+from app.schemas.booking import BookingCreateRequest, BookingResponse, InvitationCreateRequest
 from app.schemas.trip import Point
-from app.services.matching import confirmed_booking_exists, preliminary_route_conditions
+from app.services.group_planning import BookedRide
+from app.services.matching import preliminary_route_conditions
+from app.services.passenger_requests import request_projection, serialize_request
 from app.services.routing import RoutingProvider, RoutingUnavailable, assess_route, road_route
-from app.services.trips import point_wkt, serialize_trip, trip_projection
+from app.services.trip_plan import (
+    booking_ride,
+    confirmed_booking_ids,
+    confirmed_rides,
+    route_with_rides,
+    taken_seats,
+)
+from app.services.trips import get_trip, point_wkt, serialize_trip, trip_projection
+
+TRIP_CHANGED = "Confirmed passengers of the trip changed meanwhile; retry"
 
 
 def booking_projection():
@@ -32,6 +46,8 @@ def serialize_booking(row: tuple) -> BookingResponse:
         id=booking.id,
         trip_id=booking.trip_id,
         passenger_id=booking.passenger_id,
+        passenger_request_id=booking.passenger_request_id,
+        initiated_by=booking.initiated_by,
         pickup=Point(longitude=pickup_lon, latitude=pickup_lat),
         dropoff=Point(longitude=dropoff_lon, latitude=dropoff_lat),
         requested_seats=booking.requested_seats,
@@ -88,6 +104,41 @@ def list_incoming_bookings(
     return [serialize_booking(row) for row in rows]
 
 
+def _require_open_trip(trip_status: str, departure_at: datetime) -> None:
+    if trip_status != TripStatus.ACTIVE or departure_at <= datetime.now(UTC):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Trip is not available")
+
+
+def _router_unavailable() -> HTTPException:
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE, "Road router is unavailable; try again later"
+    )
+
+
+def _request_matched(
+    db: Session, request_id: uuid.UUID, except_booking: uuid.UUID | None = None
+) -> bool:
+    query = select(Booking.id).where(
+        Booking.passenger_request_id == request_id,
+        Booking.status == BookingStatus.CONFIRMED,
+    )
+    if except_booking is not None:
+        query = query.where(Booking.id != except_booking)
+    return db.scalar(query.limit(1)) is not None
+
+
+def _commit(db: Session) -> None:
+    # The seat trigger and the one-confirmed-per-request index are the last line of
+    # defence when two transactions race past the service checks.
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Seats or the passenger request were just taken; retry"
+        ) from exc
+
+
 def create_booking(
     db: Session,
     passenger_id: uuid.UUID,
@@ -102,8 +153,7 @@ def create_booking(
     snapshot = serialize_trip(row)
     if snapshot.driver_id == passenger_id:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Cannot book your own trip")
-    if snapshot.status != TripStatus.ACTIVE or snapshot.departure_at <= datetime.now(UTC):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Trip is not available")
+    _require_open_trip(snapshot.status, snapshot.departure_at)
     if data.requested_seats > snapshot.offered_seats:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Too many requested seats")
     endpoint_compatible = (
@@ -156,8 +206,7 @@ def create_booking(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Trip not found")
     if trip.driver_id == passenger_id:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Cannot book your own trip")
-    if trip.status != TripStatus.ACTIVE or trip.departure_at <= datetime.now(UTC):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Trip is not available")
+    _require_open_trip(trip.status, trip.departure_at)
     if data.requested_seats > trip.offered_seats:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Too many requested seats")
     if (
@@ -172,8 +221,8 @@ def create_booking(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "Pickup and dropoff do not match the trip"
         )
-    if db.scalar(select(Trip.id).where(Trip.id == trip.id, confirmed_booking_exists())):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Trip already has a confirmed booking")
+    if taken_seats(db, trip.id) + data.requested_seats > trip.offered_seats:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Not enough free seats on the trip")
     active_booking = db.scalar(
         select(Booking.id).where(
             Booking.trip_id == trip.id,
@@ -190,62 +239,254 @@ def create_booking(
         dropoff=point_wkt(data.dropoff),
         requested_seats=data.requested_seats,
         status=BookingStatus.PENDING,
+        initiated_by=BookingInitiator.PASSENGER,
         route_quality="road_checked" if assessment is not None else "preliminary",
         detour_minutes=assessment.detour_minutes if assessment is not None else None,
         detour_distance_m=assessment.detour_distance_m if assessment is not None else None,
         routing_checked_at=checked_at,
     )
     db.add(booking)
-    db.commit()
+    _commit(db)
     return get_booking(db, booking.id, passenger_id)
 
 
-def _lock_booking(
-    db: Session, booking_id: uuid.UUID, user_id: uuid.UUID, *, driver_only: bool
-) -> tuple[Trip, Booking]:
-    access = (
-        Trip.driver_id == user_id
-        if driver_only
-        else or_(Trip.driver_id == user_id, Booking.passenger_id == user_id)
+def _check_walk(walking_provider: RoutingProvider | None, start: Point, end: Point) -> None:
+    if walking_provider is None:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Walking router is required for a dropoff away from the passenger's destination",
+        )
+    try:
+        walk = walking_provider.route((start, end))
+        if walk is not None:
+            road_route(walk)
+    except RoutingUnavailable as exc:
+        raise _router_unavailable() from exc
+    if walk is None or walk.duration_s > get_settings().matching_walking_limit_seconds:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Dropoff is too far to walk to the passenger's destination",
+        )
+
+
+def create_invitation(
+    db: Session,
+    trip_id: uuid.UUID,
+    driver_id: uuid.UUID,
+    data: InvitationCreateRequest,
+    provider: RoutingProvider | None,
+    walking_provider: RoutingProvider | None,
+) -> BookingResponse:
+    """The driver offers a seat to a passenger request; the passenger decides."""
+    trip = get_trip(db, trip_id, driver_id)
+    _require_open_trip(trip.status, trip.departure_at)
+    row = db.execute(
+        request_projection().where(PassengerRequest.id == data.passenger_request_id)
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Passenger request not found")
+    request = serialize_request(row)
+    if request.passenger_id == driver_id:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Cannot invite yourself")
+    if (
+        request.status != PassengerRequestStatus.ACTIVE
+        or request.desired_departure_at <= datetime.now(UTC)
+    ):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is not active")
+    if request.requested_seats > trip.offered_seats:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Too many requested seats")
+    if _request_matched(db, request.id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is already matched")
+    if provider is None:
+        raise _router_unavailable()
+    dropoff = data.dropoff or request.dropoff
+    if dropoff == request.pickup:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Pickup and dropoff must differ")
+    if dropoff != request.dropoff:
+        _check_walk(walking_provider, dropoff, request.dropoff)
+
+    others = confirmed_rides(db, trip.id)
+    invited = BookedRide(
+        id=request.id,
+        pickup=request.pickup,
+        dropoff=dropoff,
+        requested_seats=request.requested_seats,
+        desired_departure_at=request.desired_departure_at,
     )
+    try:
+        combined = route_with_rides(trip, [*others, invited], provider)
+    except RoutingUnavailable as exc:
+        raise _router_unavailable() from exc
+    if combined is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Passenger does not fit the trip's detour, pickup time window or seats",
+        )
+    checked_at = datetime.now(UTC)
+
+    # Lock order everywhere: trip, then passenger request, then bookings.
+    locked_trip = db.scalar(select(Trip).where(Trip.id == trip.id).with_for_update())
+    _require_open_trip(locked_trip.status, locked_trip.departure_at)
+    locked_request = db.scalar(
+        select(PassengerRequest).where(PassengerRequest.id == request.id).with_for_update(read=True)
+    )
+    if (
+        locked_request.status != PassengerRequestStatus.ACTIVE
+        or locked_request.desired_departure_at <= datetime.now(UTC)
+    ):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is not active")
+    if _request_matched(db, request.id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is already matched")
+    if confirmed_booking_ids(db, trip.id) != {ride.id for ride in others}:
+        raise HTTPException(status.HTTP_409_CONFLICT, TRIP_CHANGED)
+    if taken_seats(db, trip.id) + request.requested_seats > locked_trip.offered_seats:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Not enough free seats on the trip")
+    active_booking = db.scalar(
+        select(Booking.id).where(
+            Booking.trip_id == trip.id,
+            Booking.passenger_id == request.passenger_id,
+            Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
+        )
+    )
+    if active_booking is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Passenger already has an active booking on this trip"
+        )
+    booking = Booking(
+        trip_id=trip.id,
+        passenger_id=request.passenger_id,
+        passenger_request_id=request.id,
+        initiated_by=BookingInitiator.DRIVER,
+        pickup=point_wkt(request.pickup),
+        dropoff=point_wkt(dropoff),
+        requested_seats=request.requested_seats,
+        status=BookingStatus.PENDING,
+        # For an invitation the detour is that of the whole route with every
+        # passenger already confirmed, as checked at invitation time.
+        route_quality="road_checked",
+        detour_minutes=combined.detour_minutes,
+        detour_distance_m=combined.detour_distance_m,
+        routing_checked_at=checked_at,
+    )
+    db.add(booking)
+    _commit(db)
+    return get_booking(db, booking.id, driver_id)
+
+
+def _access(user_id: uuid.UUID, *, deciding: bool):
+    if not deciding:
+        return or_(Trip.driver_id == user_id, Booking.passenger_id == user_id)
+    # Whoever did not create the booking confirms or rejects it.
+    return or_(
+        and_(Booking.initiated_by == BookingInitiator.PASSENGER, Trip.driver_id == user_id),
+        and_(Booking.initiated_by == BookingInitiator.DRIVER, Booking.passenger_id == user_id),
+    )
+
+
+def _accessible_trip_id(
+    db: Session, booking_id: uuid.UUID, user_id: uuid.UUID, *, deciding: bool
+) -> uuid.UUID:
     trip_id = db.scalar(
         select(Booking.trip_id)
         .join(Trip, Booking.trip_id == Trip.id)
-        .where(Booking.id == booking_id, access)
+        .where(Booking.id == booking_id, _access(user_id, deciding=deciding))
     )
     if trip_id is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Booking not found")
+    return trip_id
+
+
+def _lock_booking(
+    db: Session, booking_id: uuid.UUID, user_id: uuid.UUID, *, deciding: bool
+) -> tuple[Trip, Booking]:
+    trip_id = _accessible_trip_id(db, booking_id, user_id, deciding=deciding)
     trip = db.scalar(select(Trip).where(Trip.id == trip_id).with_for_update())
     booking = db.scalar(select(Booking).where(Booking.id == booking_id).with_for_update())
     return trip, booking
 
 
-def confirm_booking(db: Session, booking_id: uuid.UUID, driver_id: uuid.UUID) -> BookingResponse:
-    trip, booking = _lock_booking(db, booking_id, driver_id, driver_only=True)
-    if trip.status != TripStatus.ACTIVE or trip.departure_at <= datetime.now(UTC):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Trip is not available")
+def _withdraw_other_invitations(db: Session, booking: Booking) -> None:
+    """The request is matched now; its other pending invitations are moot.
+
+    SKIP LOCKED avoids waiting on (and deadlocking with) a booking another
+    transaction is changing; the unique index still rejects a second confirmation.
+    """
+    others = (
+        select(Booking.id)
+        .where(
+            Booking.passenger_request_id == booking.passenger_request_id,
+            Booking.id != booking.id,
+            Booking.status == BookingStatus.PENDING,
+        )
+        .with_for_update(skip_locked=True)
+    )
+    db.execute(
+        update(Booking)
+        .where(Booking.id.in_(others))
+        .values(status=BookingStatus.CANCELLED, updated_at=func.now()),
+        execution_options={"synchronize_session": False},
+    )
+
+
+def confirm_booking(
+    db: Session,
+    booking_id: uuid.UUID,
+    user_id: uuid.UUID,
+    provider: RoutingProvider | None,
+) -> BookingResponse:
+    trip_id = _accessible_trip_id(db, booking_id, user_id, deciding=True)
+    # With a router, the driver's route through every confirmed passenger must stay
+    # within the trip's limits. It is computed before locking and the set of
+    # confirmed passengers it was computed for is re-checked under the lock.
+    checked_ids = None
+    if provider is not None:
+        others = [ride for ride in confirmed_rides(db, trip_id) if ride.id != booking_id]
+        checked_ids = {ride.id for ride in others}
+        if others:
+            snapshot = serialize_trip(db.execute(trip_projection().where(Trip.id == trip_id)).one())
+            try:
+                combined = route_with_rides(
+                    snapshot, [*others, booking_ride(db, booking_id)], provider
+                )
+            except RoutingUnavailable as exc:
+                raise _router_unavailable() from exc
+            if combined is None:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "Route with all confirmed passengers exceeds the trip's detour, "
+                    "pickup time window or seats",
+                )
+
+    trip, booking = _lock_booking(db, booking_id, user_id, deciding=True)
+    _require_open_trip(trip.status, trip.departure_at)
     if booking.status != BookingStatus.PENDING:
         raise HTTPException(status.HTTP_409_CONFLICT, "Booking is not pending")
-    if booking.requested_seats > trip.offered_seats:
+    if taken_seats(db, trip.id) + booking.requested_seats > trip.offered_seats:
         raise HTTPException(status.HTTP_409_CONFLICT, "Not enough seats")
-    if db.scalar(select(Trip.id).where(Trip.id == trip.id, confirmed_booking_exists())):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Trip already has a confirmed booking")
+    if checked_ids is not None and confirmed_booking_ids(db, trip.id) != checked_ids:
+        raise HTTPException(status.HTTP_409_CONFLICT, TRIP_CHANGED)
+    if booking.passenger_request_id is not None and _request_matched(
+        db, booking.passenger_request_id, except_booking=booking.id
+    ):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is already matched")
     booking.status = BookingStatus.CONFIRMED
-    db.commit()
-    return get_booking(db, booking_id, driver_id)
+    if booking.passenger_request_id is not None:
+        _withdraw_other_invitations(db, booking)
+    _commit(db)
+    return get_booking(db, booking_id, user_id)
 
 
-def reject_booking(db: Session, booking_id: uuid.UUID, driver_id: uuid.UUID) -> BookingResponse:
-    _, booking = _lock_booking(db, booking_id, driver_id, driver_only=True)
+def reject_booking(db: Session, booking_id: uuid.UUID, user_id: uuid.UUID) -> BookingResponse:
+    _, booking = _lock_booking(db, booking_id, user_id, deciding=True)
     if booking.status != BookingStatus.PENDING:
         raise HTTPException(status.HTTP_409_CONFLICT, "Booking is not pending")
     booking.status = BookingStatus.REJECTED
     db.commit()
-    return get_booking(db, booking_id, driver_id)
+    return get_booking(db, booking_id, user_id)
 
 
 def cancel_booking(db: Session, booking_id: uuid.UUID, user_id: uuid.UUID) -> BookingResponse:
-    _, booking = _lock_booking(db, booking_id, user_id, driver_only=False)
+    _, booking = _lock_booking(db, booking_id, user_id, deciding=False)
     if booking.status not in (BookingStatus.PENDING, BookingStatus.CONFIRMED):
         raise HTTPException(status.HTTP_409_CONFLICT, "Booking is not active")
     booking.status = BookingStatus.CANCELLED

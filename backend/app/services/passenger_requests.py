@@ -5,12 +5,14 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
 from geoalchemy2 import Geography, Geometry
-from sqlalchemy import cast, func, select
+from sqlalchemy import cast, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.models.booking import Booking, BookingStatus
 from app.models.passenger_request import PassengerRequest, PassengerRequestStatus
 from app.models.trip import TripStatus
+from app.schemas.booking import BookingRef
 from app.schemas.passenger_request import (
     PassengerMatch,
     PassengerMatchResponse,
@@ -18,9 +20,12 @@ from app.schemas.passenger_request import (
     PassengerRequestResponse,
 )
 from app.schemas.trip import Point, TripResponse
-from app.services.group_planning import Candidate, DropoffOption, plan_group
+from app.services.group_planning import Candidate, DropoffOption, fixed_candidate, plan_group
 from app.services.routing import RoutingProvider, RoutingUnavailable, road_route
+from app.services.trip_plan import confirmed_rides
 from app.services.trips import get_trip, point_wkt
+
+ACTIVE_BOOKING = (BookingStatus.PENDING, BookingStatus.CONFIRMED)
 
 
 def request_projection():
@@ -104,6 +109,12 @@ def cancel_request(
     if request.status != PassengerRequestStatus.ACTIVE:
         raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is not active")
     request.status = PassengerRequestStatus.CANCELLED
+    # Invitations and the ride answering this request lose their purpose with it.
+    db.execute(
+        update(Booking)
+        .where(Booking.passenger_request_id == request.id, Booking.status.in_(ACTIVE_BOOKING))
+        .values(status=BookingStatus.CANCELLED, updated_at=func.now())
+    )
     db.commit()
     return get_request(db, request_id, passenger_id)
 
@@ -173,6 +184,7 @@ def _candidate_rows(
     offset: int,
     window: timedelta,
     baseline_seconds: float,
+    free_seats: int,
 ):
     geography = cast(line, Geography(geometry_type="LINESTRING", srid=4326))
     dropoff_point = cast(PassengerRequest.dropoff, Geometry(geometry_type="POINT", srid=4326))
@@ -200,8 +212,23 @@ def _candidate_rows(
             <= trip.departure_at
             + timedelta(seconds=baseline_seconds, minutes=trip.max_detour_minutes)
             + window,
-            PassengerRequest.requested_seats <= trip.offered_seats,
+            PassengerRequest.requested_seats <= free_seats,
             func.ST_DWithin(PassengerRequest.pickup, geography, radius),
+            # Already matched to some trip: not available to other drivers.
+            ~select(Booking.id)
+            .where(
+                Booking.passenger_request_id == PassengerRequest.id,
+                Booking.status == BookingStatus.CONFIRMED,
+            )
+            .exists(),
+            # Already riding in this trip under another request or a direct booking.
+            ~select(Booking.id)
+            .where(
+                Booking.trip_id == trip.id,
+                Booking.passenger_id == PassengerRequest.passenger_id,
+                Booking.status == BookingStatus.CONFIRMED,
+            )
+            .exists(),
         )
         .order_by(func.ST_Distance(PassengerRequest.pickup, geography), PassengerRequest.id)
         .limit(limit)
@@ -262,6 +289,10 @@ def find_passengers(
     )
     simple_line = db.scalar(select(func.ST_IsSimple(line)))
     window = timedelta(minutes=settings.matching_time_window_minutes)
+    # Confirmed passengers stay in the route; new ones are planned around them.
+    confirmed = confirmed_rides(db, trip.id)
+    fixed = [fixed_candidate(ride) for ride in confirmed]
+    free_seats = trip.offered_seats - sum(ride.requested_seats for ride in confirmed)
     candidates: list[Candidate] = []
     processed: set[uuid.UUID] = set()
     rejected: dict[str, int] = {}
@@ -277,6 +308,7 @@ def find_passengers(
                 offset,
                 window,
                 baseline.duration_s,
+                free_seats,
             )
             for row in rows:
                 request = serialize_request(row)
@@ -309,8 +341,10 @@ def find_passengers(
                 provider,
                 settings.matching_max_extra_distance_m,
                 settings.matching_time_window_minutes,
+                fixed=fixed,
             )
-            if len(plan.rides) >= trip.offered_seats or radius == 1000:
+            planned_seats = sum(ride.candidate.request.requested_seats for ride in plan.rides)
+            if not plan.fixed_ok or planned_seats >= trip.offered_seats or radius == 1000:
                 break
     except RoutingUnavailable:
         return PassengerMatchResponse(
@@ -319,13 +353,38 @@ def find_passengers(
             items=[],
             baseline_route=baseline_route,
             max_extra_distance_m=settings.matching_max_extra_distance_m,
+            confirmed_count=len(confirmed),
+            limit=limit,
+            offset=offset,
+        )
+    if not plan.fixed_ok:
+        # The accepted passengers themselves no longer fit (e.g. after a road data
+        # update); do not certify any route or propose anyone else.
+        return PassengerMatchResponse(
+            quality="preliminary",
+            reason="confirmed_route_infeasible",
+            items=[],
+            baseline_route=baseline_route,
+            max_extra_distance_m=settings.matching_max_extra_distance_m,
+            confirmed_count=len(confirmed),
             limit=limit,
             offset=offset,
         )
     rejected.update(plan.rejected)
     final_route = road_route(plan.route)
+    confirmed_ids = {ride.id for ride in confirmed}
+    active_bookings = {
+        passenger_id: BookingRef(id=booking_id, status=booking_status, initiated_by=initiator)
+        for booking_id, passenger_id, booking_status, initiator in db.execute(
+            select(Booking.id, Booking.passenger_id, Booking.status, Booking.initiated_by).where(
+                Booking.trip_id == trip.id, Booking.status.in_(ACTIVE_BOOKING)
+            )
+        )
+    }
     items = []
     for ride in plan.rides:
+        if ride.candidate.request.id in confirmed_ids:
+            continue
         request = ride.candidate.request
         pickup_eta = trip.departure_at + timedelta(seconds=ride.pickup_eta_seconds)
         items.append(
@@ -346,6 +405,7 @@ def find_passengers(
                 selected_dropoff=ride.dropoff.point,
                 walking_minutes=ride.dropoff.walking_seconds / 60,
                 corridor_m=ride.candidate.corridor_m,
+                booking=active_bookings.get(request.passenger_id),
             )
         )
     return PassengerMatchResponse(
@@ -358,6 +418,7 @@ def find_passengers(
         corridor_500=corridor_500,
         corridor_1000=corridor_1000,
         assigned_count=len(items),
+        confirmed_count=len(confirmed),
         rejected=rejected,
         max_extra_distance_m=settings.matching_max_extra_distance_m,
     )
