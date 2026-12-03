@@ -35,3 +35,27 @@ def test_routing_url_requires_explicit_valid_configuration(monkeypatch: MonkeyPa
     monkeypatch.setenv("ROUTING_BASE_URL", "https://user:password@routing.example.com")
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_telegram_settings_are_validated(monkeypatch: MonkeyPatch) -> None:
+    assert Settings().telegram_bot_token.get_secret_value() == ""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:" + "A" * 35)
+    assert Settings().telegram_bot_token.get_secret_value().startswith("123456789:")
+    # The token must not be echoed back in errors or reprs.
+    assert "AAAA" not in repr(Settings())
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "not-a-token")
+    with pytest.raises(ValidationError):
+        Settings()
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN")
+
+    monkeypatch.setenv("TELEGRAM_MINI_APP_URL", "http://t.me/example_bot/app")
+    with pytest.raises(ValidationError):
+        Settings()
+    monkeypatch.setenv("TELEGRAM_MINI_APP_URL", "https://t.me/example_bot/app")
+    assert Settings().telegram_mini_app_url == "https://t.me/example_bot/app"
+
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET", "x" * 40)
+    monkeypatch.setenv("TELEGRAM_API_BASE_URL", "http://telegram.internal")
+    with pytest.raises(ValidationError):
+        Settings()

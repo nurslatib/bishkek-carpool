@@ -1,3 +1,4 @@
+import re
 from functools import lru_cache
 from urllib.parse import urlsplit
 
@@ -32,6 +33,13 @@ class Settings(BaseSettings):
     routing_timeout_seconds: float = Field(default=1.5, gt=0, le=10)
     routing_max_checks_per_search: int = Field(default=5, ge=1, le=100)
     routing_max_snap_distance_m: int = Field(default=100, ge=1, le=2000)
+    # Telegram Mini App login and bot notifications (ADR 0007); empty token disables both.
+    telegram_bot_token: SecretStr = SecretStr("")
+    telegram_init_data_max_age_seconds: int = Field(default=86400, ge=60, le=604800)
+    telegram_api_base_url: str = "https://api.telegram.org"
+    telegram_mini_app_url: str = ""
+    telegram_timeout_seconds: float = Field(default=5, gt=0, le=30)
+    notification_poll_seconds: float = Field(default=5, ge=1, le=300)
 
     @model_validator(mode="after")
     def validate_auth_settings(self) -> "Settings":
@@ -55,6 +63,16 @@ class Settings(BaseSettings):
                 or url.fragment
             ):
                 raise ValueError("Routing URLs must be HTTP(S) base URLs without credentials")
+        token = self.telegram_bot_token.get_secret_value()
+        if token and not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", token):
+            raise ValueError("TELEGRAM_BOT_TOKEN must look like '<bot id>:<secret>'")
+        api = urlsplit(self.telegram_api_base_url)
+        if api.scheme not in ("http", "https") or not api.hostname or api.username or api.query:
+            raise ValueError("TELEGRAM_API_BASE_URL must be an HTTP(S) base URL")
+        if self.app_env != "local" and api.scheme != "https":
+            raise ValueError("TELEGRAM_API_BASE_URL must use HTTPS outside local development")
+        if self.telegram_mini_app_url and urlsplit(self.telegram_mini_app_url).scheme != "https":
+            raise ValueError("TELEGRAM_MINI_APP_URL must be an HTTPS link")
         return self
 
     @property

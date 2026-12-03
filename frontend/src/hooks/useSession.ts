@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { carpoolApi } from '../api/carpool'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { auth, carpoolApi } from '../api/carpool'
 import { ApiError } from '../api/client'
+import { inTelegram, telegramInitData } from '../telegram/webApp'
 import type { User } from '../types/api'
 
 // sessionStorage: the token survives a reload of the tab but not its closing,
@@ -17,11 +18,17 @@ function readStored(): Stored | null {
   }
 }
 
-export function useSession(onExpired: () => void) {
+/**
+ * The signed-in user. Inside Telegram the signed launch data signs the user in,
+ * and signs them in again when the token expires; elsewhere the user logs in by email.
+ */
+export function useSession(onMessage: (message: string) => void) {
   const [session, setSession] = useState<Stored | null>(readStored)
   const [user, setUser] = useState<User | null>(null)
+  const [signingIn, setSigningIn] = useState(() => inTelegram && !readStored())
   const token = session?.token || ''
   const api = useMemo(() => carpoolApi(token), [token])
+  const started = useRef(false)
 
   const logout = useCallback(() => {
     sessionStorage.removeItem(storageKey)
@@ -35,20 +42,46 @@ export function useSession(onExpired: () => void) {
     setSession(next)
   }, [])
 
+  const signInWithTelegram = useCallback(async () => {
+    setSigningIn(true)
+    try {
+      const result = await auth.telegram(telegramInitData)
+      login(result.access_token, result.expires_in)
+    } catch (cause) {
+      logout()
+      onMessage(cause instanceof Error ? cause.message : 'Не удалось войти через Telegram.')
+    } finally {
+      setSigningIn(false)
+    }
+  }, [login, logout, onMessage])
+
+  /** The server refused the token, or it ran out. */
+  const expire = useCallback(() => {
+    logout()
+    if (inTelegram) void signInWithTelegram()
+    else onMessage('Сессия истекла — войдите снова.')
+  }, [logout, signInWithTelegram, onMessage])
+
+  useEffect(() => {
+    if (!inTelegram || started.current || readStored()) return
+    started.current = true
+    void signInWithTelegram()
+  }, [signInWithTelegram])
+
   useEffect(() => {
     if (!session) return
-    const timer = window.setTimeout(() => { logout(); onExpired() }, Math.max(0, session.expiresAt - Date.now()))
+    const timer = window.setTimeout(expire, Math.max(0, session.expiresAt - Date.now()))
     return () => window.clearTimeout(timer)
-  }, [session, logout, onExpired])
+  }, [session, expire])
 
   useEffect(() => {
     if (!token) return
     let current = true
     api.me().then((me) => { if (current) setUser(me) }).catch((cause) => {
-      if (current && cause instanceof ApiError && cause.sessionExpired) { logout(); onExpired() }
+      if (current && cause instanceof ApiError && cause.sessionExpired) expire()
     })
     return () => { current = false }
-  }, [api, token, logout, onExpired])
+  }, [api, token, expire])
 
-  return { token, api, user, login, logout, expiresAt: session?.expiresAt ?? null }
+  return { token, api, user, login, logout, expire, signingIn, signInWithTelegram }
 }

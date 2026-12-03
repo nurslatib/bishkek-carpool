@@ -7,9 +7,11 @@ from sqlalchemy import cast, func, select, update
 from sqlalchemy.orm import Session
 
 from app.models.booking import Booking, BookingStatus
+from app.models.notification import NotificationKind
 from app.models.trip import Trip, TripStatus
 from app.models.vehicle import Vehicle
 from app.schemas.trip import Point, TripCreateRequest, TripResponse
+from app.services.notifications import notify
 
 
 def point_wkt(point: Point) -> WKTElement:
@@ -105,13 +107,16 @@ def cancel_trip(db: Session, trip_id: uuid.UUID, user_id: uuid.UUID) -> TripResp
     if trip.status != TripStatus.ACTIVE:
         raise HTTPException(status.HTTP_409_CONFLICT, "Trip is not active")
     trip.status = TripStatus.CANCELLED
-    db.execute(
+    cancelled = db.execute(
         update(Booking)
         .where(
             Booking.trip_id == trip.id,
             Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
         )
         .values(status=BookingStatus.CANCELLED, updated_at=func.now())
-    )
+        .returning(Booking.id, Booking.passenger_id),
+        execution_options={"synchronize_session": False},
+    ).all()
+    notify(db, [(id_, passenger, NotificationKind.TRIP_CANCELLED) for id_, passenger in cancelled])
     db.commit()
     return get_trip(db, trip_id, user_id)

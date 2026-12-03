@@ -33,12 +33,17 @@ class LoginRequest(BaseModel):
         return value.strip().lower()
 
 
+class TelegramLoginRequest(BaseModel):
+    # The raw `initData` string Telegram passed to the Mini App.
+    init_data: str = Field(min_length=1, max_length=4096)
+
+
 class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
     name: str
-    email: EmailStr
+    email: EmailStr | None
     created_at: datetime
 
 

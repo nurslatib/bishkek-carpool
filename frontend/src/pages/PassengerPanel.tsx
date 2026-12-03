@@ -37,7 +37,12 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
   useEffect(() => { if (tab === 'mine') refresh() }, [tab, refresh])
 
   const now = Date.now()
-  const activeRequest = requests.find((request) => request.status === 'active') ?? null
+  const activeRequests = requests.filter((request) => request.status === 'active')
+  // An invitation answers one of the passenger's requests; it may drop them off away from its point B.
+  const walkGoal = (booking: Booking) => {
+    const request = requests.find((item) => item.id === booking.passenger_request_id)
+    return request && !samePlace(booking.dropoff, request.dropoff) ? request : null
+  }
   const invitations = bookings.filter((booking) => booking.status === 'pending' && booking.initiated_by === 'driver')
   const upcoming = bookings.filter((booking) =>
     (booking.status === 'confirmed' || (booking.status === 'pending' && booking.initiated_by === 'passenger'))
@@ -80,8 +85,9 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
   }
 
   const showBooking = (booking: Booking) => {
-    const walkTo = activeRequest && booking.passenger_request_id === activeRequest.id && !samePlace(booking.dropoff, activeRequest.dropoff)
-      ? [{ id: `goal-${activeRequest.id}`, kind: 'destination' as const, point: activeRequest.dropoff, label: '★', title: 'Ваша точка Б — дальше пешком' }]
+    const goal = walkGoal(booking)
+    const walkTo = goal
+      ? [{ id: `goal-${goal.id}`, kind: 'destination' as const, point: goal.dropoff, label: '★', title: 'Ваша точка Б — дальше пешком' }]
       : []
     showScene({ ...emptyScene, pins: [...bookingPins(booking), ...walkTo] })
   }
@@ -94,7 +100,7 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
   const decline = (booking: Booking) => run(async () => {
     await api.reject(booking.id)
     await load()
-    setNotice('Приглашение отклонено. Ваш запрос остаётся опубликованным.')
+    setNotice('Приглашение отклонено. Ваш запрос по-прежнему виден водителям.')
   })
   const cancel = (booking: Booking) => {
     const text = booking.status === 'confirmed'
@@ -109,10 +115,9 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
     await run(async () => { await api.cancelRequest(request.id); await load(); setNotice('Запрос отменён.') })
   }
 
-  const invitationNote = (booking: Booking) =>
-    activeRequest && booking.passenger_request_id === activeRequest.id && !samePlace(booking.dropoff, activeRequest.dropoff)
-      ? 'Водитель высадит вас у своего маршрута — дальше пешком до вашей точки Б (★ на карте).'
-      : 'Посадка и высадка — точки вашего запроса.'
+  const invitationNote = (booking: Booking) => walkGoal(booking)
+    ? 'Водитель высадит вас у своего маршрута — дальше пешком до вашей точки Б (★ на карте).'
+    : 'Посадка и высадка — точки вашего запроса.'
 
   return <>
     <Tabs tab={tab} setTab={setTab} planLabel="Найти поездку" attention={invitations.length} />
@@ -150,13 +155,9 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
 
       <section className="card">
         <div className="card-heading">Запрос для водителей</div>
-        {activeRequest ? <>
-          <p className="hint">Ваш запрос опубликован: посадка {formatTime(activeRequest.desired_departure_at)}, {seatsText(activeRequest.requested_seats)}. Приглашения водителей придут во вкладку «Мои поездки».</p>
-          <button type="button" className="secondary" onClick={() => setTab('mine')}>Открыть «Мои поездки»</button>
-        </> : <>
-          <p className="hint">Не нашли подходящую поездку? Опубликуйте запрос с этими точками и временем: водители по пути увидят его и смогут пригласить вас.</p>
-          <button type="button" className="secondary" disabled={busy} onClick={publishRequest}>Опубликовать запрос</button>
-        </>}
+        <p className="hint">Не нашли подходящую поездку? Опубликуйте запрос с этими точками и временем: водители по пути увидят его и смогут пригласить вас. Запросов может быть несколько — например, на утро и на вечер.</p>
+        <button type="button" className="secondary" disabled={busy} onClick={publishRequest}>Опубликовать запрос</button>
+        {activeRequests.length > 0 && <p className="hint">Опубликовано запросов: {activeRequests.length}. <button type="button" className="link-button" onClick={() => setTab('mine')}>Открыть «Мои поездки»</button></p>}
       </section>
     </> : <>
       {invitations.length > 0 && <section className="card attention">
@@ -170,15 +171,15 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
         {upcoming.map((booking) => <BookingCard key={booking.id} booking={booking} viewer="passenger" busy={busy} onShow={showBooking} onCancel={cancel} />)}
       </section>
 
-      {activeRequest && <section className="card">
-        <div className="card-heading">Мой запрос</div>
-        <div className="item">
-          <span>Посадка {formatTime(activeRequest.desired_departure_at)} · {seatsText(activeRequest.requested_seats)}</span>
+      {activeRequests.length > 0 && <section className="card">
+        <div className="card-heading">Мои запросы для водителей</div>
+        {activeRequests.map((request) => <div className="item" key={request.id}>
+          <span>Посадка {formatTime(request.desired_departure_at)} · {seatsText(request.requested_seats)}</span>
           <div className="item-actions">
-            <button type="button" className="secondary" onClick={() => showScene({ ...emptyScene, pins: passengerPins(activeRequest.id, activeRequest.pickup, activeRequest.dropoff, '', 'мой запрос') })}>На карте</button>
-            <button type="button" className="secondary danger" disabled={busy} onClick={() => cancelRequest(activeRequest)}>Отменить запрос</button>
+            <button type="button" className="secondary" onClick={() => showScene({ ...emptyScene, pins: passengerPins(request.id, request.pickup, request.dropoff, '', 'мой запрос') })}>На карте</button>
+            <button type="button" className="secondary danger" disabled={busy} onClick={() => cancelRequest(request)}>Отменить запрос</button>
           </div>
-        </div>
+        </div>)}
       </section>}
 
       {history.length > 0 && <details className="card history">

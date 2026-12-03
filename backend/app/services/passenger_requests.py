@@ -10,8 +10,9 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.booking import Booking, BookingStatus
+from app.models.notification import NotificationKind
 from app.models.passenger_request import PassengerRequest, PassengerRequestStatus
-from app.models.trip import TripStatus
+from app.models.trip import Trip, TripStatus
 from app.schemas.booking import BookingRef
 from app.schemas.passenger_request import (
     PassengerMatch,
@@ -21,6 +22,7 @@ from app.schemas.passenger_request import (
 )
 from app.schemas.trip import Point, TripResponse
 from app.services.group_planning import Candidate, DropoffOption, fixed_candidate, plan_group
+from app.services.notifications import notify
 from app.services.routing import RoutingProvider, RoutingUnavailable, road_route
 from app.services.trip_plan import confirmed_rides
 from app.services.trips import get_trip, point_wkt
@@ -110,10 +112,31 @@ def cancel_request(
         raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is not active")
     request.status = PassengerRequestStatus.CANCELLED
     # Invitations and the ride answering this request lose their purpose with it.
+    affected = db.execute(
+        select(Booking.id, Booking.status, Trip.driver_id)
+        .join(Trip, Booking.trip_id == Trip.id)
+        .where(Booking.passenger_request_id == request.id, Booking.status.in_(ACTIVE_BOOKING))
+        .with_for_update(of=Booking)
+    ).all()
     db.execute(
         update(Booking)
-        .where(Booking.passenger_request_id == request.id, Booking.status.in_(ACTIVE_BOOKING))
-        .values(status=BookingStatus.CANCELLED, updated_at=func.now())
+        .where(Booking.id.in_([row.id for row in affected]))
+        .values(status=BookingStatus.CANCELLED, updated_at=func.now()),
+        execution_options={"synchronize_session": False},
+    )
+    # A pending booking of a request is a driver's invitation the passenger now declines.
+    notify(
+        db,
+        [
+            (
+                row.id,
+                row.driver_id,
+                NotificationKind.CANCELLED_BY_PASSENGER
+                if row.status == BookingStatus.CONFIRMED
+                else NotificationKind.INVITATION_DECLINED,
+            )
+            for row in affected
+        ],
     )
     db.commit()
     return get_request(db, request_id, passenger_id)

@@ -43,3 +43,12 @@ details.history[open] summary { margin-bottom: 6px; }
 .map-topbar { left: 64px; }
 .item-heading strong { min-width: 0; }
 @media (max-width: 850px) { .map-topbar { left: 56px; } }
+.link-button { border: 0; background: none; padding: 0; color: #277a56; font: inherit; font-weight: 800; text-decoration: underline; }
+
+/* Phones and the Telegram Mini App: the map stays on top, the panel scrolls under it. */
+@media (max-width: 850px) {
+  .map-area { order: -1; position: sticky; top: 0; z-index: 600; height: 40vh; min-height: 260px; }
+  .map-topbar { display: none; }
+  .map-legend { bottom: 8px; padding: 8px 10px; }
+  .sidebar { box-shadow: 0 -10px 28px #16324718; }
+}

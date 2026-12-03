@@ -1,6 +1,5 @@
 import os
 import uuid
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from threading import Barrier
@@ -15,7 +14,7 @@ from sqlalchemy.orm import Session
 from starlette.testclient import TestClient
 
 from app.core.config import Settings
-from app.db.session import engine, get_db
+from app.db.session import engine
 from app.main import app
 from app.models.booking import Booking, BookingStatus
 from app.models.trip import Trip, TripStatus
@@ -34,28 +33,6 @@ from app.services.routing import (
 from app.services.trips import point_wkt
 
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture
-def db_client() -> Iterator[TestClient]:
-    if os.getenv("RUN_DB_TESTS") != "1":
-        pytest.skip("PostgreSQL/PostGIS integration tests are disabled")
-    if not engine.url.database.endswith("_test"):
-        pytest.fail("Integration tests require a *_test database")
-    with engine.connect() as connection:
-        transaction = connection.begin()
-
-        def override_db() -> Iterator[Session]:
-            with Session(bind=connection, join_transaction_mode="create_savepoint") as session:
-                yield session
-
-        app.dependency_overrides[get_db] = override_db
-        try:
-            with TestClient(app) as client:
-                yield client
-        finally:
-            app.dependency_overrides.clear()
-            transaction.rollback()
 
 
 def register_and_login(client: TestClient, email: str) -> tuple[dict, dict[str, str]]:

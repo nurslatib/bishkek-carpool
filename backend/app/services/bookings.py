@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
 from app.models.booking import Booking, BookingInitiator, BookingStatus
+from app.models.notification import NotificationKind
 from app.models.passenger_request import PassengerRequest, PassengerRequestStatus
 from app.models.trip import Trip, TripStatus
 from app.models.user import User
@@ -22,6 +23,7 @@ from app.schemas.booking import (
 from app.schemas.trip import Point
 from app.services.group_planning import BookedRide
 from app.services.matching import preliminary_route_conditions
+from app.services.notifications import notify
 from app.services.passenger_requests import request_projection, serialize_request
 from app.services.routing import RoutingProvider, RoutingUnavailable, assess_route, road_route
 from app.services.trip_plan import (
@@ -56,6 +58,8 @@ def booking_projection():
             Vehicle.make_model,
             Vehicle.color,
             passenger.name,
+            driver.telegram_username,
+            passenger.telegram_username,
         )
         .join(Trip, Booking.trip_id == Trip.id)
         .join(driver, Trip.driver_id == driver.id)
@@ -79,7 +83,11 @@ def serialize_booking(row: tuple) -> BookingResponse:
         make_model,
         color,
         passenger_name,
+        driver_username,
+        passenger_username,
     ) = row
+    # Participants of a confirmed ride may write to each other; until then, no contact.
+    confirmed = booking.status == BookingStatus.CONFIRMED
     return BookingResponse(
         id=booking.id,
         trip_id=booking.trip_id,
@@ -104,8 +112,10 @@ def serialize_booking(row: tuple) -> BookingResponse:
             driver_name=driver_name,
             vehicle_make_model=make_model,
             vehicle_color=color,
+            driver_telegram_username=driver_username if confirmed else None,
         ),
         passenger_name=passenger_name,
+        passenger_telegram_username=passenger_username if confirmed else None,
     )
 
 
@@ -288,6 +298,8 @@ def create_booking(
         routing_checked_at=checked_at,
     )
     db.add(booking)
+    db.flush()
+    notify(db, [(booking.id, trip.driver_id, NotificationKind.BOOKING_REQUESTED)])
     _commit(db)
     return get_booking(db, booking.id, passenger_id)
 
@@ -411,6 +423,8 @@ def create_invitation(
         routing_checked_at=checked_at,
     )
     db.add(booking)
+    db.flush()
+    notify(db, [(booking.id, booking.passenger_id, NotificationKind.INVITATION_RECEIVED)])
     _commit(db)
     return get_booking(db, booking.id, driver_id)
 
@@ -453,21 +467,24 @@ def _withdraw_other_invitations(db: Session, booking: Booking) -> None:
     SKIP LOCKED avoids waiting on (and deadlocking with) a booking another
     transaction is changing; the unique index still rejects a second confirmation.
     """
-    others = (
-        select(Booking.id)
+    others = db.execute(
+        select(Booking.id, Trip.driver_id)
+        .join(Trip, Booking.trip_id == Trip.id)
         .where(
             Booking.passenger_request_id == booking.passenger_request_id,
             Booking.id != booking.id,
             Booking.status == BookingStatus.PENDING,
         )
-        .with_for_update(skip_locked=True)
-    )
+        .with_for_update(of=Booking, skip_locked=True)
+    ).all()
     db.execute(
         update(Booking)
-        .where(Booking.id.in_(others))
+        .where(Booking.id.in_([row.id for row in others]))
         .values(status=BookingStatus.CANCELLED, updated_at=func.now()),
         execution_options={"synchronize_session": False},
     )
+    # For those drivers the passenger has, in effect, declined their invitation.
+    notify(db, [(row.id, row.driver_id, NotificationKind.INVITATION_DECLINED) for row in others])
 
 
 def confirm_booking(
@@ -514,23 +531,45 @@ def confirm_booking(
     booking.status = BookingStatus.CONFIRMED
     if booking.passenger_request_id is not None:
         _withdraw_other_invitations(db, booking)
+    if booking.initiated_by == BookingInitiator.PASSENGER:
+        notify(db, [(booking.id, booking.passenger_id, NotificationKind.BOOKING_CONFIRMED)])
+    else:
+        notify(db, [(booking.id, trip.driver_id, NotificationKind.INVITATION_ACCEPTED)])
     _commit(db)
     return get_booking(db, booking_id, user_id)
 
 
 def reject_booking(db: Session, booking_id: uuid.UUID, user_id: uuid.UUID) -> BookingResponse:
-    _, booking = _lock_booking(db, booking_id, user_id, deciding=True)
+    trip, booking = _lock_booking(db, booking_id, user_id, deciding=True)
     if booking.status != BookingStatus.PENDING:
         raise HTTPException(status.HTTP_409_CONFLICT, "Booking is not pending")
     booking.status = BookingStatus.REJECTED
+    if booking.initiated_by == BookingInitiator.PASSENGER:
+        notify(db, [(booking.id, booking.passenger_id, NotificationKind.BOOKING_REJECTED)])
+    else:
+        notify(db, [(booking.id, trip.driver_id, NotificationKind.INVITATION_DECLINED)])
     db.commit()
     return get_booking(db, booking_id, user_id)
 
 
 def cancel_booking(db: Session, booking_id: uuid.UUID, user_id: uuid.UUID) -> BookingResponse:
-    _, booking = _lock_booking(db, booking_id, user_id, deciding=False)
+    trip, booking = _lock_booking(db, booking_id, user_id, deciding=False)
     if booking.status not in (BookingStatus.PENDING, BookingStatus.CONFIRMED):
         raise HTTPException(status.HTTP_409_CONFLICT, "Booking is not active")
+    by_driver = trip.driver_id == user_id
+    # Withdrawing one's own pending request or invitation tells the other side nothing new.
+    withdrawn = booking.status == BookingStatus.PENDING and booking.initiated_by == (
+        BookingInitiator.DRIVER if by_driver else BookingInitiator.PASSENGER
+    )
     booking.status = BookingStatus.CANCELLED
+    if not withdrawn:
+        notify(
+            db,
+            [
+                (booking.id, booking.passenger_id, NotificationKind.CANCELLED_BY_DRIVER)
+                if by_driver
+                else (booking.id, trip.driver_id, NotificationKind.CANCELLED_BY_PASSENGER)
+            ],
+        )
     db.commit()
     return get_booking(db, booking_id, user_id)

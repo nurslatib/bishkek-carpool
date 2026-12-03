@@ -10,7 +10,7 @@ export type Route = {
 }
 export type Corridor = { type: 'Polygon'; coordinates: [number, number][][] }
 
-export type User = { id: string; name: string; email: string; created_at: string }
+export type User = { id: string; name: string; email: string | null; created_at: string }
 export type TokenResponse = { access_token: string; token_type: string; expires_in: number }
 
 export type Vehicle = { id: string; owner_id: string; make_model: string; color: string; passenger_seats: number }
@@ -100,8 +100,12 @@ export type Booking = {
     driver_name: string
     vehicle_make_model: string
     vehicle_color: string
+    /** Only once the booking is confirmed. */
+    driver_telegram_username: string | null
   }
   passenger_name: string
+  /** Only once the booking is confirmed. */
+  passenger_telegram_username: string | null
 }
 export type BookingInput = { trip_id: string; pickup: Point; dropoff: Point; requested_seats: number }
 export type InvitationInput = { passenger_request_id: string; dropoff?: Point | null }

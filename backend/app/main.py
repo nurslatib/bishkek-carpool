@@ -1,8 +1,35 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings
+from app.db.session import SessionLocal
+from app.services.notifications import NotificationWorker, TelegramBotApi
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    token = settings.telegram_bot_token.get_secret_value()
+    # Without a bot token there is no one to send notifications through (ADR 0007).
+    worker = None
+    if token:
+        sender = TelegramBotApi(
+            token,
+            settings.telegram_api_base_url,
+            settings.telegram_timeout_seconds,
+            settings.telegram_mini_app_url,
+        )
+        worker = NotificationWorker(SessionLocal, sender, settings.notification_poll_seconds)
+        worker.start()
+    try:
+        yield
+    finally:
+        if worker is not None:
+            worker.stop()
 
 
 def create_app() -> FastAPI:
@@ -12,6 +39,7 @@ def create_app() -> FastAPI:
         version="0.1.0",
         docs_url="/docs",
         redoc_url="/redoc",
+        lifespan=lifespan,
     )
     application.add_middleware(
         CORSMiddleware,

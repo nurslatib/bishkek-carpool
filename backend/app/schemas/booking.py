@@ -30,7 +30,7 @@ class InvitationCreateRequest(BaseModel):
 
 
 class BookingTrip(BaseModel):
-    """What both participants need to recognise the ride; no contacts or exact ends."""
+    """What both participants need to recognise the ride; no exact ends."""
 
     origin_name: str
     destination_name: str
@@ -39,6 +39,8 @@ class BookingTrip(BaseModel):
     driver_name: str
     vehicle_make_model: str
     vehicle_color: str
+    # Only for a confirmed booking, and only if the driver has a Telegram username.
+    driver_telegram_username: str | None = None
 
 
 class BookingResponse(BaseModel):
@@ -59,6 +61,7 @@ class BookingResponse(BaseModel):
     updated_at: datetime
     trip: BookingTrip
     passenger_name: str
+    passenger_telegram_username: str | None = None
 
 
 class BookingRef(BaseModel):

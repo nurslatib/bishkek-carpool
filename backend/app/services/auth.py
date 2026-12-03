@@ -22,6 +22,11 @@ def register_user(db: Session, data: RegisterRequest) -> User:
 
 def authenticate_user(db: Session, email: str, password: str) -> User:
     user = db.scalar(select(User).where(User.email == email))
-    if user is None or not verify_password(password, user.password_hash):
+    # Accounts created through Telegram have no password and cannot sign in this way.
+    if (
+        user is None
+        or user.password_hash is None
+        or not verify_password(password, user.password_hash)
+    ):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid email or password")
     return user

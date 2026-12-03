@@ -1,10 +1,11 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { ApiError } from './api/client'
 import { AuthCard } from './components/AuthCard'
 import { emptyScene, MapView, type MapPin, type MapScene } from './components/MapView'
 import { pointLabels } from './components/PointFields'
 import type { PanelProps, PointKey, Role, Run, Tab } from './components/types'
 import { useSession } from './hooks/useSession'
+import { announceReady, inTelegram } from './telegram/webApp'
 import { DriverPanel } from './pages/DriverPanel'
 import { PassengerPanel } from './pages/PassengerPanel'
 import type { Point } from './types/api'
@@ -24,8 +25,8 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const onExpired = useCallback(() => setError('Сессия истекла — войдите снова.'), [])
-  const { token, api, user, login, logout } = useSession(onExpired)
+  const { token, api, user, login, logout, expire, signingIn, signInWithTelegram } = useSession(setError)
+  useEffect(announceReady, [])
 
   const run: Run = useCallback(async (action, options) => {
     const quiet = options?.quiet ?? false
@@ -34,13 +35,13 @@ export default function App() {
       await action()
       return true
     } catch (cause) {
-      if (cause instanceof ApiError && cause.sessionExpired) { logout(); setError(cause.message) }
+      if (cause instanceof ApiError && cause.sessionExpired) expire()
       else if (!quiet) setError(cause instanceof Error ? cause.message : 'Операция не выполнена.')
       return false
     } finally {
       if (!quiet) setBusy(false)
     }
-  }, [logout])
+  }, [expire])
 
   const setTab = useCallback((next: Tab) => {
     setTabState(next); setScene(emptyScene); setError(''); setNotice('')
@@ -72,9 +73,13 @@ export default function App() {
         <p className="intro">{role === 'driver'
           ? 'Опубликуйте маршрут и время — подберём пассажиров с посадкой и высадкой по пути и пригласим их.'
           : 'Укажите посадку, высадку и время — найдём водителей по пути. Или опубликуйте запрос, и водитель пригласит вас сам.'}</p>
-        <AuthCard run={run} busy={busy} onLogin={login} />
+        {inTelegram ? <section className="card">
+          <div className="card-heading">{signingIn ? 'Входим через Telegram…' : 'Вход через Telegram'}</div>
+          <p className="hint">Аккаунт создаётся по вашему профилю Telegram: имя видят попутчики, а username — только после подтверждения поездки.</p>
+          {!signingIn && <button type="button" className="primary" onClick={() => void signInWithTelegram()}>Войти через Telegram</button>}
+        </section> : <AuthCard run={run} busy={busy} onLogin={login} />}
       </> : <>
-        <div className="user-line"><span>{user ? `Вы вошли как ${user.name}` : 'Вход выполнен'}</span><button type="button" className="text-button" onClick={logout}>Выйти</button></div>
+        <div className="user-line"><span>{user ? `Вы вошли как ${user.name}` : 'Вход выполнен'}</span>{!inTelegram && <button type="button" className="text-button" onClick={logout}>Выйти</button>}</div>
         {role === 'passenger' ? <PassengerPanel {...panel} /> : <DriverPanel {...panel} />}
       </>}
       <p className="footnote">Маршруты считает OSRM по графу OpenStreetMap; карта — только фон. Актуальные знаки и перекрытия проверяйте на месте.</p>
