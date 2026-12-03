@@ -13,6 +13,7 @@ MVP не включает платежи, встроенный чат, ML, ди�
 - `backend/` — Python 3.13, FastAPI, SQLAlchemy, Alembic, Psycopg, GeoAlchemy2, pytest и Ruff.
 - `frontend/` — React/TypeScript/Vite/Leaflet: два режима, точки А/Б, поиск, бронирование, приглашения, «Мои поездки», дорожные маршруты на карте и режим Telegram Mini App.
 - `docs/` — продуктовые и технические решения.
+- `CHANGELOG.md` — журнал изменений по задачам; `AGENTS.md` и `CLAUDE.md` — правила работы для участников и Claude Code.
 - `compose.yaml` — локальные PostgreSQL 17 + PostGIS 3.5, OSRM 5.27.1, API и frontend.
 
 Backend — модульный монолит. HTTP-слой вызывает сервисы, сервисы содержат бизнес-правила, repositories инкапсулируют только полезные операции с данными, а модели описывают PostgreSQL/PostGIS. Подробности: [docs/architecture.md](docs/architecture.md).
