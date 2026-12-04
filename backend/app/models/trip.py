@@ -1,9 +1,19 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 
 from geoalchemy2 import Geography
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, func
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -34,6 +44,11 @@ class Trip(Base):
         ),
         Index("ix_trips_destination_hub_arrival", "destination_hub_id", "arrive_by"),
         Index("ix_trips_origin_hub_departure", "origin_hub_id", "departure_at"),
+        # One trip per schedule and date (ADR 0010).
+        UniqueConstraint("schedule_id", "schedule_date", name="uq_trips_schedule_date"),
+        CheckConstraint(
+            "schedule_id IS NULL OR schedule_date IS NOT NULL", name="trips_schedule_has_date"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -66,6 +81,16 @@ class Trip(Base):
     offered_seats: Mapped[int] = mapped_column(nullable=False)
     max_detour_minutes: Mapped[int] = mapped_column(nullable=False)
     status: Mapped[str] = mapped_column(String(16), default=TripStatus.ACTIVE, nullable=False)
+    # The evening run may invite matching passengers on the driver's behalf (ADR 0010).
+    auto_invite: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+    # The regular trip this one was created from, and for which date.
+    schedule_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("trip_schedules.id", ondelete="SET NULL", name="trips_schedule_id_fkey"),
+    )
+    schedule_date: Mapped[date | None] = mapped_column(Date)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

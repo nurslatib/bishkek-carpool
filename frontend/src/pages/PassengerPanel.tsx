@@ -2,16 +2,20 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { BookingCard } from '../components/BookingCard'
 import { emptyScene } from '../components/MapView'
 import { PointFields } from '../components/PointFields'
+import { RepeatToggle, ScheduleFields, ScheduleItem, workdays, type Repeat } from '../components/ScheduleFields'
 import { Tabs } from '../components/Tabs'
 import type { PanelProps, PointKey } from '../components/types'
 import { usePolling } from '../hooks/usePolling'
 import {
-  bishkekInputValue, bookingStatusText, formatClock, formatTime, leaveAt, minutesText, rideTimeText, seatsText, toIsoInstant, walks,
+  bishkekInputValue, bookingStatusText, clockText, formatClock, formatTime, leaveAt, minutesText, rideTimeText, seatsText,
+  toIsoInstant, walks, weekdaysText,
 } from '../lib/format'
 import { hubName } from '../lib/hubs'
 import { bookingPins, passengerPins, tripPins } from '../lib/pins'
 import { keepIfEqual } from '../lib/state'
-import type { Booking, PassengerRequest, Point, SearchInput, TripMatch, TripSearchResponse, WalkMinutes } from '../types/api'
+import type {
+  Booking, PassengerRequest, Point, RideSchedule, SearchInput, TripMatch, TripSearchResponse, WalkMinutes,
+} from '../types/api'
 
 const keys: PointKey[] = ['pickup', 'dropoff']
 const recentMs = 3 * 60 * 60_000
@@ -30,6 +34,11 @@ export function PassengerPanel({
   const [results, setResults] = useState<{ signature: string; response: TripSearchResponse } | null>(null)
   const [bookings, setBookings] = useState<Booking[]>([])
   const [requests, setRequests] = useState<PassengerRequest[]>([])
+  const [schedules, setSchedules] = useState<RideSchedule[]>([])
+  // Regular rides (ADR 0010): one direction on chosen weekdays at a Bishkek time.
+  const [regular, setRegular] = useState(false)
+  const [repeat, setRepeat] = useState<Repeat>(workdays)
+  const [savedSchedule, setSavedSchedule] = useState<RideSchedule | null>(null)
 
   // A ride to a hub is planned by when to arrive there, any other by when to be picked up (ADR 0008).
   const toHub = hubIds.dropoff !== null
@@ -38,11 +47,15 @@ export function PassengerPanel({
   const found = results?.signature === signature ? results.response : null
 
   const load = useCallback(async () => {
-    const [nextBookings, nextRequests] = await Promise.all([api.myBookings(), api.myRequests()])
+    const [nextBookings, nextRequests, nextSchedules] = await Promise.all([
+      api.myBookings(), api.myRequests(), api.rideSchedules(),
+    ])
     setBookings(keepIfEqual(nextBookings))
     setRequests(keepIfEqual(nextRequests))
+    setSchedules(keepIfEqual(nextSchedules))
+    return nextRequests
   }, [api])
-  const refresh = useCallback(() => { void run(load, { quiet: true }) }, [run, load])
+  const refresh = useCallback(() => { void run(async () => { await load() }, { quiet: true }) }, [run, load])
   usePolling(refresh, 30_000)
   useEffect(() => { if (tab === 'mine') refresh() }, [tab, refresh])
 
@@ -77,6 +90,7 @@ export function PassengerPanel({
 
   async function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (regular) return saveSchedule()
     await run(async () => {
       const response = await api.searchTrips(ride())
       setResults({ signature, response })
@@ -101,6 +115,62 @@ export function PassengerPanel({
       await load()
       setNotice('Запрос опубликован. Водители по пути увидят его и смогут пригласить вас — приглашения появятся в «Мои поездки».')
     })
+  }
+
+  async function saveSchedule() {
+    await run(async () => {
+      if (!repeat.weekdays.length) throw new Error('Выберите хотя бы один день недели.')
+      const schedule = await api.createRideSchedule({
+        ...(hubIds.pickup ? { pickup_hub_id: hubIds.pickup } : { pickup: points.pickup }),
+        ...(hubIds.dropoff ? { dropoff_hub_id: hubIds.dropoff } : { dropoff: points.dropoff }),
+        weekdays: repeat.weekdays, local_time: repeat.time, ...(repeat.until ? { valid_until: repeat.until } : {}),
+        requested_seats: seats, max_walk_minutes: walk,
+      })
+      // A day whose evening run has passed (e.g. today) gets its request at once (ADR 0010).
+      const already = (await load()).find((request) => request.schedule_id === schedule.id && request.status === 'active')
+      setSavedSchedule(schedule)
+      setNotice(`Регулярная поездка сохранена: ${weekdaysText(schedule.weekdays)} в ${clockText(schedule.local_time)}. ${already
+        ? `Запрос (${rideTimeText(already)}) уже опубликован: водители по пути могут пригласить вас. На следующие дни водителя подберём вечером накануне в 20:00`
+        : 'Вечером накануне в 20:00 подберём водителя'} — приглашение придёт сюда и в бот.`)
+    })
+  }
+
+  const setEnd = (key: PointKey, hubId: string | null, point: Point) => {
+    const hub = hubId ? hubs.find((item) => item.id === hubId) : undefined
+    if (hub) setHub(key, hub)
+    else setPoint(key, point)
+  }
+  /** The way back: the same days, the ends swapped; only the time is left to choose. */
+  function addReturn(schedule: RideSchedule) {
+    setEnd('pickup', schedule.dropoff_hub_id, schedule.dropoff)
+    setEnd('dropoff', schedule.pickup_hub_id, schedule.pickup)
+    setRepeat({ weekdays: schedule.weekdays, time: '', until: schedule.valid_until ?? '' })
+    setSeats(schedule.requested_seats)
+    setWalk(schedule.max_walk_minutes)
+    setRegular(true)
+    setSavedSchedule(null)
+    setNotice('Обратная поездка: точки поменяли местами, дни недели те же. Укажите время и сохраните.')
+  }
+
+  const scheduleTitle = (schedule: RideSchedule) => {
+    const from = hubName(hubs, schedule.pickup_hub_id)
+    const to = hubName(hubs, schedule.dropoff_hub_id)
+    return to ? `К ${to}` : from ? `От ${from}` : 'Между вашими точками А и Б'
+  }
+  const scheduleText = (schedule: RideSchedule) => [
+    `${weekdaysText(schedule.weekdays)} · ${schedule.dropoff_hub_id ? 'успеть к' : 'посадка в'} ${clockText(schedule.local_time)}`,
+    seatsText(schedule.requested_seats),
+    walkLimitText(schedule.max_walk_minutes),
+  ].join(' · ')
+  const toggleSchedule = (schedule: RideSchedule) => run(async () => {
+    const active = schedule.status !== 'active'
+    await api.setRideSchedule(schedule.id, active)
+    await load()
+    setNotice(active ? 'Регулярная поездка снова активна.' : 'Регулярная поездка на паузе: новые запросы не публикуются. Уже опубликованные — в «Мои запросы».')
+  })
+  const deleteSchedule = (schedule: RideSchedule) => {
+    if (!window.confirm('Удалить регулярную поездку? Уже опубликованные по ней запросы останутся — отмените их отдельно, если нужно.')) return
+    void run(async () => { await api.deleteRideSchedule(schedule.id); await load(); setNotice('Регулярная поездка удалена.') })
   }
 
   function showMatch(match: TripMatch) {
@@ -149,7 +219,8 @@ export function PassengerPanel({
     const to = hubName(hubs, request.dropoff_hub_id)
     const from = hubName(hubs, request.pickup_hub_id)
     const hub = to ? `к ${to}` : from ? `от ${from}` : ''
-    return [hub, rideTimeText(request), walkLimitText(request.max_walk_minutes)].filter(Boolean).join(' · ')
+    return [hub, rideTimeText(request), walkLimitText(request.max_walk_minutes), request.schedule_id ? 'по расписанию' : '']
+      .filter(Boolean).join(' · ')
   }
 
   const invitationNote = (booking: Booking) => {
@@ -163,10 +234,22 @@ export function PassengerPanel({
   return <>
     <Tabs tab={tab} setTab={setTab} planLabel="Найти поездку" attention={invitations.length} />
     {tab === 'plan' ? <>
+      {savedSchedule && <section className="card attention">
+        <div className="card-heading">Регулярная поездка сохранена</div>
+        <p className="hint">{scheduleTitle(savedSchedule)} · {weekdaysText(savedSchedule.weekdays)} в {clockText(savedSchedule.local_time)}. Ездите и обратно? Добавьте обратную поездку — точки поменяем местами, дни оставим те же.</p>
+        <div className="item-actions">
+          <button type="button" className="secondary accept" onClick={() => addReturn(savedSchedule)}>Добавить обратную</button>
+          <button type="button" className="secondary" onClick={() => setSavedSchedule(null)}>Не нужно</button>
+        </div>
+      </section>}
+
       <form className="card" onSubmit={search}>
         <div className="card-heading">Куда едем?</div>
+        <RepeatToggle regular={regular} onChange={setRegular} />
         <PointFields keys={keys} points={points} selected={selected} onSelect={setSelected} onChange={setPoint} hubs={hubs} hubIds={hubIds} onHub={setHub} />
-        <label className="form-field">{toHub ? 'К какому времени приехать' : 'Когда удобно сесть'} · время Бишкека<input required type="datetime-local" value={time} onChange={(event) => setTime(event.target.value)} /></label>
+        {regular
+          ? <ScheduleFields value={repeat} onChange={setRepeat} timeLabel={`${toHub ? 'Успеть к' : 'Посадка в'} · Бишкек`} />
+          : <label className="form-field">{toHub ? 'К какому времени приехать' : 'Когда удобно сесть'} · время Бишкека<input required type="datetime-local" value={time} onChange={(event) => setTime(event.target.value)} /></label>}
         <label className="form-field">Сколько мест нужно<input required type="number" min={1} max={8} value={seats} onChange={(event) => setSeats(Number(event.target.value))} /></label>
         <label className="form-field">Готов дойти пешком до посадки и от высадки<select value={walk} onChange={(event) => setWalk(Number(event.target.value) as WalkMinutes)}>
           {walkChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
@@ -174,10 +257,11 @@ export function PassengerPanel({
         <p className="hint">{walk === 0
           ? 'Подходящих поездок может быть меньше: водителю придётся заезжать прямо к вам.'
           : 'Водитель может забрать вас на своём маршруте неподалёку — ему не нужен крюк, и поездок найдётся больше.'}</p>
-        <button className="primary" disabled={busy}>{busy ? 'Подождите…' : 'Найти водителей'}</button>
+        {regular && <p className="hint">Одно направление. В каждый выбранный день опубликуем запрос, а вечером накануне в 20:00 подберём водителя по пути. Приглашение нужно принять до 23:00, иначе место отдадут другим. Обратную добавите сразу после сохранения.</p>}
+        <button className="primary" disabled={busy}>{busy ? 'Подождите…' : regular ? 'Сохранить регулярную поездку' : 'Найти водителей'}</button>
       </form>
 
-      {found && <section className="card">
+      {!regular && found && <section className="card">
         <div className="card-heading">Водители по пути<span className="muted">{found.items.length}</span></div>
         {found.items.length === 0 && <p className="hint">Пока никого. Опубликуйте запрос ниже — водитель сможет пригласить вас, когда поедет в вашу сторону.</p>}
         {found.items.map((match) => {
@@ -206,12 +290,12 @@ export function PassengerPanel({
         {found.items.length > 0 && <p className="hint">Бронь — запрос водителю. Место закрепится, когда он подтвердит.</p>}
       </section>}
 
-      <section className="card">
+      {!regular && <section className="card">
         <div className="card-heading">Запрос для водителей</div>
         <p className="hint">Не нашли подходящую поездку? Опубликуйте запрос с этими точками и временем: водители по пути увидят его и смогут пригласить вас. Запросов может быть несколько — например, на утро и на вечер.</p>
         <button type="button" className="secondary" disabled={busy} onClick={publishRequest}>Опубликовать запрос</button>
         {activeRequests.length > 0 && <p className="hint">Опубликовано запросов: {activeRequests.length}. <button type="button" className="link-button" onClick={() => setTab('mine')}>Открыть «Мои поездки»</button></p>}
-      </section>
+      </section>}
     </> : <>
       {invitations.length > 0 && <section className="card attention">
         <div className="card-heading">Вас приглашают</div>
@@ -233,6 +317,14 @@ export function PassengerPanel({
             <button type="button" className="secondary danger" disabled={busy} onClick={() => cancelRequest(request)}>Отменить запрос</button>
           </div>
         </div>)}
+      </section>}
+
+      {schedules.length > 0 && <section className="card">
+        <div className="card-heading">Регулярные поездки<span className="muted">{schedules.length}</span></div>
+        {schedules.map((schedule) => <ScheduleItem key={schedule.id} title={scheduleTitle(schedule)} details={scheduleText(schedule)}
+          schedule={schedule} busy={busy}
+          onShow={() => showScene({ ...emptyScene, pins: passengerPins(schedule.id, schedule.pickup, schedule.dropoff, '', 'регулярная поездка') })}
+          onToggle={() => toggleSchedule(schedule)} onDelete={() => deleteSchedule(schedule)} />)}
       </section>}
 
       {history.length > 0 && <details className="card history">

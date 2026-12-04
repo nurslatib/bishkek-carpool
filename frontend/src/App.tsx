@@ -33,6 +33,12 @@ export default function App() {
   const [notice, setNotice] = useState('')
   const { token, api, user, login, logout, expire, signingIn, signInWithTelegram } = useSession(setError)
   useEffect(announceReady, [])
+  // The evening summary's button opens the app as `?cancel_trip=<id>` (ADR 0010).
+  const [cancelTripId, setCancelTripId] = useState(() => new URLSearchParams(window.location.search).get('cancel_trip'))
+  const cancelHandled = useCallback(() => {
+    setCancelTripId(null)
+    history.replaceState(null, '', window.location.pathname + window.location.hash)
+  }, [])
 
   const run: Run = useCallback(async (action, options) => {
     const quiet = options?.quiet ?? false
@@ -55,6 +61,10 @@ export default function App() {
   function switchRole(next: Role) {
     setRole(next); setTab('plan'); setSelected(roleKeys[next][0])
   }
+  useEffect(() => {
+    if (!token || !cancelTripId) return
+    setRole('driver'); setSelected('origin'); setTab('mine')
+  }, [token, cancelTripId, setTab])
   // A point set on the map or by coordinates is no longer a hub.
   const setPoint = useCallback((key: PointKey, point: Point) => {
     setPoints((current) => ({ ...current, [key]: point }))
@@ -106,7 +116,7 @@ export default function App() {
         </section> : <AuthCard run={run} busy={busy} onLogin={login} />}
       </> : <>
         <div className="user-line"><span>{user ? `Вы вошли как ${user.name}` : 'Вход выполнен'}</span>{!inTelegram && <button type="button" className="text-button" onClick={logout}>Выйти</button>}</div>
-        {role === 'passenger' ? <PassengerPanel {...panel} /> : <DriverPanel {...panel} />}
+        {role === 'passenger' ? <PassengerPanel {...panel} /> : <DriverPanel {...panel} cancelTripId={cancelTripId} onCancelHandled={cancelHandled} />}
       </>}
       <p className="footnote">Маршруты считает OSRM по графу OpenStreetMap; карта — только фон. Актуальные знаки и перекрытия проверяйте на месте.</p>
       {(error || notice) && <div className="toasts">

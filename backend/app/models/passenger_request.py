@@ -1,9 +1,19 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 
 from geoalchemy2 import Geography
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, SmallInteger, String, func
+from sqlalchemy import (
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    SmallInteger,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -36,6 +46,14 @@ class PassengerRequest(Base):
         CheckConstraint(
             "max_walk_minutes IN (0, 3, 5)", name="passenger_request_walk_minutes_valid"
         ),
+        # One request per schedule and date (ADR 0010).
+        UniqueConstraint(
+            "schedule_id", "schedule_date", name="uq_passenger_requests_schedule_date"
+        ),
+        CheckConstraint(
+            "schedule_id IS NULL OR schedule_date IS NOT NULL",
+            name="passenger_requests_schedule_has_date",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -65,6 +83,14 @@ class PassengerRequest(Base):
     status: Mapped[str] = mapped_column(
         String(16), default=PassengerRequestStatus.ACTIVE, nullable=False
     )
+    # The regular ride this request was created from, and for which date.
+    schedule_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "ride_schedules.id", ondelete="SET NULL", name="passenger_requests_schedule_id_fkey"
+        ),
+    )
+    schedule_date: Mapped[date | None] = mapped_column(Date)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

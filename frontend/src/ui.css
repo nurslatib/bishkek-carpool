@@ -68,3 +68,15 @@ details.history[open] summary { margin-bottom: 6px; }
 /* Virtual stops: a pickup on the driver's route the passenger walks to (ADR 0009). */
 .map-pin.stop { background: #fff; color: #e56b3a; border: 3px dashed #e56b3a; }
 .walk-line { font-weight: 700; color: #2f4e4b; }
+
+/* Regular rides (ADR 0010): once or regularly, weekday chips, the auto-invite switch. */
+.repeat-toggle { margin: 0 0 14px; }
+.field-title { display: block; color: #687e7d; font-size: 11px; font-weight: 700; }
+.weekday-chips { display: flex; gap: 5px; margin-top: 6px; }
+.weekday-chip { flex: 1; min-width: 0; border: 1px solid #dde7e2; border-radius: 8px; background: #fbfdfc; color: #61766f; padding: 7px 0; font-size: 11px; font-weight: 800; }
+.weekday-chip.active { background: #277a56; border-color: #277a56; color: #fff; }
+label.check-field { display: flex; align-items: flex-start; gap: 8px; margin-top: 14px; color: #2f4e4b; line-height: 1.45; }
+label.check-field input { width: auto; margin: 1px 0 0; flex: none; }
+.chip.expired { background: #f1f2f2; color: #8a9696; }
+.item.booking.expired { opacity: .75; }
+.tag { display: inline-block; margin-left: 4px; border-radius: 999px; padding: 1px 7px; background: #e5f5ea; color: #20774d; font-size: 10px; font-weight: 800; }

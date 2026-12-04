@@ -1,7 +1,8 @@
 import json
 import math
 import uuid
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
 
 from fastapi import HTTPException, status
 from geoalchemy2 import Geography, Geometry
@@ -20,16 +21,25 @@ from app.schemas.passenger_request import (
     PassengerRequestCreate,
     PassengerRequestResponse,
 )
-from app.schemas.trip import Point, TripResponse
-from app.services.group_planning import Candidate, fixed_candidate, plan_group
+from app.schemas.trip import Point, RoadRoute, TripResponse
+from app.services.group_planning import (
+    BookedRide,
+    Candidate,
+    GroupPlan,
+    fixed_candidate,
+    plan_group,
+)
 from app.services.hubs import resolve_end
 from app.services.notifications import notify
-from app.services.routing import RoutingProvider, RoutingUnavailable, road_route
-from app.services.trip_plan import confirmed_rides
+from app.services.routing import RouteMetrics, RoutingProvider, RoutingUnavailable, road_route
+from app.services.trip_plan import held_rides, holds_seats
 from app.services.trips import get_trip, point_wkt
 from app.services.virtual_stops import closest_on_line, stop_options, walk_limit_seconds
 
 ACTIVE_BOOKING = (BookingStatus.PENDING, BookingStatus.CONFIRMED)
+# The evening run leaves alone a passenger who already rides or is invited this close
+# to the request's time (ADR 0010).
+BUSY_WINDOW = timedelta(hours=2)
 
 
 def request_projection():
@@ -57,6 +67,7 @@ def serialize_request(row: tuple) -> PassengerRequestResponse:
         requested_seats=request.requested_seats,
         max_walk_minutes=request.max_walk_minutes,
         status=request.status,
+        schedule_id=request.schedule_id,
         created_at=request.created_at,
     )
 
@@ -67,7 +78,12 @@ def request_moment(request: PassengerRequest | PassengerRequestResponse) -> date
 
 
 def create_request(
-    db: Session, passenger_id: uuid.UUID, data: PassengerRequestCreate
+    db: Session,
+    passenger_id: uuid.UUID,
+    data: PassengerRequestCreate,
+    *,
+    schedule_id: uuid.UUID | None = None,
+    schedule_date: date | None = None,
 ) -> PassengerRequestResponse:
     if (data.desired_departure_at or data.arrive_by) <= datetime.now(UTC):
         raise HTTPException(
@@ -88,6 +104,8 @@ def create_request(
         requested_seats=data.requested_seats,
         max_walk_minutes=data.max_walk_minutes,
         status=PassengerRequestStatus.ACTIVE,
+        schedule_id=schedule_id,
+        schedule_date=schedule_date,
     )
     db.add(request)
     db.commit()
@@ -189,6 +207,36 @@ def _local_side(coordinates: list[tuple[float, float]], pickup: Point) -> int:
     return 1 if closest[0][1] > 0 else -1
 
 
+def request_moment_column():
+    """SQL twin of ``request_moment``."""
+    return func.coalesce(PassengerRequest.desired_departure_at, PassengerRequest.arrive_by)
+
+
+def not_busy():
+    """Conditions on ``PassengerRequest`` for the evening run (ADR 0010).
+
+    The request has no booking or invitation yet, and its passenger has no active
+    booking on any trip leaving within ``BUSY_WINDOW`` of the request's time.
+    """
+    moment = request_moment_column()
+    return (
+        ~select(Booking.id)
+        .where(
+            Booking.passenger_request_id == PassengerRequest.id,
+            Booking.status.in_(ACTIVE_BOOKING),
+        )
+        .exists(),
+        ~select(Booking.id)
+        .join(Trip, Booking.trip_id == Trip.id)
+        .where(
+            Booking.passenger_id == PassengerRequest.passenger_id,
+            Booking.status.in_(ACTIVE_BOOKING),
+            Trip.departure_at.between(moment - BUSY_WINDOW, moment + BUSY_WINDOW),
+        )
+        .exists(),
+    )
+
+
 def _candidate_rows(
     db: Session,
     line,
@@ -201,6 +249,7 @@ def _candidate_rows(
     arrival_window: timedelta,
     baseline_seconds: float,
     free_seats: int,
+    evening: bool,
 ):
     now = datetime.now(UTC)
     # A pickup time must fit the trip's departure; a hub deadline must not be earlier
@@ -257,14 +306,16 @@ def _candidate_rows(
                 Booking.status == BookingStatus.CONFIRMED,
             )
             .exists(),
-            # Already riding in this trip under another request or a direct booking.
+            # Already in this trip's route under another request, a direct booking or
+            # a live evening invitation.
             ~select(Booking.id)
             .where(
                 Booking.trip_id == trip.id,
                 Booking.passenger_id == PassengerRequest.passenger_id,
-                Booking.status == BookingStatus.CONFIRMED,
+                holds_seats(),
             )
             .exists(),
+            *(not_busy() if evening else ()),
         )
         # Riders of the trip's own hub first, so the bounded candidate list is spent on them.
         .order_by(
@@ -276,62 +327,58 @@ def _candidate_rows(
     return db.execute(query).all()
 
 
-def find_passengers(
+@dataclass
+class PassengerPlan:
+    """The driver's group proposal, or why there is none (``reason``).
+
+    ``held`` are the trip's passengers already holding seats; they are fixed in the
+    plan and its ``rides`` include them.
+    """
+
+    reason: str | None
+    baseline: RouteMetrics | None = None
+    baseline_route: RoadRoute | None = None
+    held: list[BookedRide] = field(default_factory=list)
+    plan: GroupPlan | None = None
+
+
+def plan_passengers(
     db: Session,
-    trip_id: uuid.UUID,
-    driver_id: uuid.UUID,
+    trip: TripResponse,
     provider: RoutingProvider | None,
     walking_provider: RoutingProvider | None,
     limit: int,
     offset: int,
-) -> PassengerMatchResponse:
-    trip = get_trip(db, trip_id, driver_id)
-    now = datetime.now(UTC)
-    if trip.status != TripStatus.ACTIVE or trip.departure_at <= now:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Trip is not available")
+    *,
+    evening: bool = False,
+) -> PassengerPlan:
+    """Plan passenger requests into an available trip (ADRs 0005, 0009).
+
+    Shared by the driver's proposal and the evening run; the run (``evening``) also
+    skips requests already answered and passengers busy at that time (ADR 0010).
+    """
     settings = get_settings()
     if provider is None:
-        return PassengerMatchResponse(
-            quality="preliminary", reason="router_unavailable", items=[], limit=limit, offset=offset
-        )
+        return PassengerPlan("router_unavailable")
     try:
         baseline = provider.route((trip.origin, trip.destination))
         if baseline is None:
-            return PassengerMatchResponse(
-                quality="preliminary", reason="no_route", items=[], limit=limit, offset=offset
-            )
+            return PassengerPlan("no_route")
         baseline_route = road_route(baseline)
         if len(baseline.legs) != 1:
             raise RoutingUnavailable
     except RoutingUnavailable:
-        return PassengerMatchResponse(
-            quality="preliminary", reason="router_unavailable", items=[], limit=limit, offset=offset
-        )
+        return PassengerPlan("router_unavailable")
     if walking_provider is None:
-        return PassengerMatchResponse(
-            quality="preliminary",
-            reason="walking_router_unavailable",
-            items=[],
-            baseline_route=baseline_route,
-            max_extra_distance_m=settings.matching_max_extra_distance_m,
-            limit=limit,
-            offset=offset,
-        )
+        return PassengerPlan("walking_router_unavailable", baseline, baseline_route)
 
     line = func.ST_GeomFromGeoJSON(json.dumps(baseline_route.geometry.model_dump()))
-    line_geography = cast(line, Geography(geometry_type="LINESTRING", srid=4326))
-    corridor_500 = json.loads(
-        db.scalar(select(func.ST_AsGeoJSON(cast(func.ST_Buffer(line_geography, 500), Geometry))))
-    )
-    corridor_1000 = json.loads(
-        db.scalar(select(func.ST_AsGeoJSON(cast(func.ST_Buffer(line_geography, 1000), Geometry))))
-    )
     simple_line = db.scalar(select(func.ST_IsSimple(line)))
     window = timedelta(minutes=settings.matching_time_window_minutes)
-    # Confirmed passengers stay in the route; new ones are planned around them.
-    confirmed = confirmed_rides(db, trip.id)
-    fixed = [fixed_candidate(ride) for ride in confirmed]
-    free_seats = trip.offered_seats - sum(ride.requested_seats for ride in confirmed)
+    # Passengers holding seats stay in the route; new ones are planned around them.
+    held = held_rides(db, trip.id)
+    fixed = [fixed_candidate(ride) for ride in held]
+    free_seats = trip.offered_seats - sum(ride.requested_seats for ride in held)
     candidates: list[Candidate] = []
     processed: set[uuid.UUID] = set()
     try:
@@ -340,7 +387,7 @@ def find_passengers(
                 db,
                 line,
                 trip,
-                driver_id,
+                trip.driver_id,
                 radius,
                 min(limit, 12),
                 offset,
@@ -348,6 +395,7 @@ def find_passengers(
                 timedelta(minutes=settings.matching_arrival_window_minutes),
                 baseline.duration_s,
                 free_seats,
+                evening,
             )
             for row in rows:
                 request = serialize_request(row)
@@ -397,31 +445,62 @@ def find_passengers(
             if not plan.fixed_ok or planned_seats >= trip.offered_seats or radius == 1000:
                 break
     except RoutingUnavailable:
-        return PassengerMatchResponse(
-            quality="preliminary",
-            reason="router_unavailable",
-            items=[],
-            baseline_route=baseline_route,
-            max_extra_distance_m=settings.matching_max_extra_distance_m,
-            confirmed_count=len(confirmed),
-            limit=limit,
-            offset=offset,
-        )
+        return PassengerPlan("router_unavailable", baseline, baseline_route, held)
     if not plan.fixed_ok:
-        # The accepted passengers themselves no longer fit (e.g. after a road data
+        # The passengers holding seats themselves no longer fit (e.g. after a road data
         # update); do not certify any route or propose anyone else.
+        return PassengerPlan("confirmed_route_infeasible", baseline, baseline_route, held, plan)
+    return PassengerPlan(None, baseline, baseline_route, held, plan)
+
+
+def new_rides(result: PassengerPlan):
+    """Planned rides of passengers not yet holding seats on the trip."""
+    held_ids = {ride.id for ride in result.held}
+    return [ride for ride in result.plan.rides if ride.candidate.request.id not in held_ids]
+
+
+def find_passengers(
+    db: Session,
+    trip_id: uuid.UUID,
+    driver_id: uuid.UUID,
+    provider: RoutingProvider | None,
+    walking_provider: RoutingProvider | None,
+    limit: int,
+    offset: int,
+) -> PassengerMatchResponse:
+    trip = get_trip(db, trip_id, driver_id)
+    now = datetime.now(UTC)
+    if trip.status != TripStatus.ACTIVE or trip.departure_at <= now:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Trip is not available")
+    settings = get_settings()
+    result = plan_passengers(db, trip, provider, walking_provider, limit, offset)
+    if result.reason is not None:
         return PassengerMatchResponse(
             quality="preliminary",
-            reason="confirmed_route_infeasible",
+            reason=result.reason,
             items=[],
-            baseline_route=baseline_route,
-            max_extra_distance_m=settings.matching_max_extra_distance_m,
-            confirmed_count=len(confirmed),
+            baseline_route=result.baseline_route,
+            max_extra_distance_m=None
+            if result.baseline_route is None
+            else settings.matching_max_extra_distance_m,
+            confirmed_count=len(result.held),
             limit=limit,
             offset=offset,
         )
+    plan, baseline = result.plan, result.baseline
+    line_geography = cast(
+        func.ST_GeomFromGeoJSON(json.dumps(result.baseline_route.geometry.model_dump())),
+        Geography(geometry_type="LINESTRING", srid=4326),
+    )
+    corridor_500, corridor_1000 = (
+        json.loads(
+            db.scalar(
+                select(func.ST_AsGeoJSON(cast(func.ST_Buffer(line_geography, meters), Geometry)))
+            )
+        )
+        for meters in (500, 1000)
+    )
     final_route = road_route(plan.route)
-    confirmed_ids = {ride.id for ride in confirmed}
     active_bookings = {
         passenger_id: BookingRef(id=booking_id, status=booking_status, initiated_by=initiator)
         for booking_id, passenger_id, booking_status, initiator in db.execute(
@@ -431,9 +510,7 @@ def find_passengers(
         )
     }
     items = []
-    for ride in plan.rides:
-        if ride.candidate.request.id in confirmed_ids:
-            continue
+    for ride in new_rides(result):
         request = ride.candidate.request
         pickup_eta = trip.departure_at + timedelta(seconds=ride.pickup_eta_seconds)
         items.append(
@@ -448,7 +525,7 @@ def find_passengers(
                 pickup_time_difference_minutes=None
                 if request.desired_departure_at is None
                 else abs((pickup_eta - request.desired_departure_at).total_seconds()) / 60,
-                driver_route=baseline_route,
+                driver_route=result.baseline_route,
                 shared_route=final_route,
                 selected_pickup=ride.pickup.point,
                 pickup_walking_minutes=ride.pickup.walking_seconds / 60,
@@ -463,12 +540,12 @@ def find_passengers(
         items=items,
         limit=limit,
         offset=offset,
-        baseline_route=baseline_route,
+        baseline_route=result.baseline_route,
         final_route=final_route,
         corridor_500=corridor_500,
         corridor_1000=corridor_1000,
         assigned_count=len(items),
-        confirmed_count=len(confirmed),
+        confirmed_count=len(result.held),
         rejected=plan.rejected,
         max_extra_distance_m=settings.matching_max_extra_distance_m,
     )

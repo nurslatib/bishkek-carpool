@@ -7,6 +7,7 @@ from app.api.v1.routes import (
     hubs,
     passenger_requests,
     routing,
+    schedules,
     trips,
     vehicles,
 )
@@ -20,3 +21,4 @@ api_router.include_router(trips.router, tags=["trips"])
 api_router.include_router(passenger_requests.router, tags=["passenger-requests"])
 api_router.include_router(routing.router, tags=["routing"])
 api_router.include_router(bookings.router, tags=["bookings"])
+api_router.include_router(schedules.router, tags=["schedules"])

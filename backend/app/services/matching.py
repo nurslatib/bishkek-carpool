@@ -25,7 +25,7 @@ from app.services.routing import (
     assess_route,
     road_route,
 )
-from app.services.trip_plan import confirmed_seats
+from app.services.trip_plan import held_seats
 from app.services.trips import serialize_trip, trip_projection
 from app.services.virtual_stops import nearest_on_route, stop_options, walk_limit_seconds
 
@@ -206,7 +206,7 @@ def search_trips(
                 Trip.driver_id != user_id,
                 Trip.departure_at > now,
                 *time_conditions,
-                Trip.offered_seats - confirmed_seats() >= data.requested_seats,
+                Trip.offered_seats - held_seats() >= data.requested_seats,
                 *((endpoint_compatible,) if provider is None else ()),
             )
             .order_by(*ordering, pickup_distance + dropoff_distance, Trip.id)

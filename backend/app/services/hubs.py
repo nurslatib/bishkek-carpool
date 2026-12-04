@@ -20,7 +20,7 @@ from app.models.passenger_request import PassengerRequest, PassengerRequestStatu
 from app.models.trip import Trip, TripStatus
 from app.schemas.hub import HubResponse, HubSlot
 from app.schemas.trip import Point
-from app.services.trip_plan import confirmed_seats
+from app.services.trip_plan import held_seats
 
 HUB_FILE = Path(__file__).resolve().parents[1] / "data" / "hubs.json"
 DEMAND_HOURS = 24
@@ -188,7 +188,7 @@ def _free_seats(db: Session, hub_column, time_column, now: datetime, horizon: da
         select(
             hub_column.label("hub_id"),
             _bucket(time_column).label("slot"),
-            (Trip.offered_seats - confirmed_seats()).label("free"),
+            (Trip.offered_seats - held_seats()).label("free"),
         )
         .where(
             Trip.status == TripStatus.ACTIVE,

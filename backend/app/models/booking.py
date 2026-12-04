@@ -15,6 +15,8 @@ class BookingStatus(StrEnum):
     CONFIRMED = "confirmed"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
+    # An evening invitation nobody accepted in time (ADR 0010).
+    EXPIRED = "expired"
 
 
 class BookingInitiator(StrEnum):
@@ -36,8 +38,16 @@ class Booking(Base):
     __table_args__ = (
         CheckConstraint("requested_seats BETWEEN 1 AND 8", name="booking_seats_1_8"),
         CheckConstraint(
-            "status IN ('pending', 'confirmed', 'rejected', 'cancelled')",
+            "status IN ('pending', 'confirmed', 'rejected', 'cancelled', 'expired')",
             name="booking_status_valid",
+        ),
+        CheckConstraint(
+            "expires_at IS NULL OR initiated_by = 'driver'", name="booking_expiry_only_invitations"
+        ),
+        Index(
+            "ix_bookings_pending_expiry",
+            "expires_at",
+            postgresql_where=text("status = 'pending' AND expires_at IS NOT NULL"),
         ),
         CheckConstraint(
             "route_quality IN ('preliminary', 'road_checked')", name="booking_route_quality_valid"
@@ -107,6 +117,9 @@ class Booking(Base):
     detour_minutes: Mapped[float | None] = mapped_column(Float, nullable=True)
     detour_distance_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     routing_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Evening invitations only (ADR 0010): until then the invitation holds its seats;
+    # afterwards it expires and the seats are free again.
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

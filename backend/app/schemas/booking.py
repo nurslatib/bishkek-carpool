@@ -61,6 +61,8 @@ class BookingResponse(BaseModel):
     detour_minutes: float | None
     detour_distance_m: float | None
     routing_checked_at: datetime | None
+    # Evening invitations only: accept by then, or the invitation expires (ADR 0010).
+    expires_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     trip: BookingTrip

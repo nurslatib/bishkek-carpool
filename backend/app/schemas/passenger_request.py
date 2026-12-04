@@ -27,6 +27,8 @@ class PassengerRequestResponse(BaseModel):
     requested_seats: int
     max_walk_minutes: int = 5
     status: PassengerRequestStatus
+    # Set for a request created from the passenger's regular schedule (ADR 0010).
+    schedule_id: uuid.UUID | None = None
     created_at: datetime
 
 

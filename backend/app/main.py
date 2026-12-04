@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.db.session import SessionLocal
+from app.services.evening import EveningScheduler
 from app.services.notifications import NotificationWorker, TelegramBotApi
 
 
@@ -25,9 +26,16 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         )
         worker = NotificationWorker(SessionLocal, sender, settings.notification_poll_seconds)
         worker.start()
+    # Evening run and invitation expiry (ADR 0010); off unless SCHEDULER_ENABLED.
+    scheduler = None
+    if settings.scheduler_enabled:
+        scheduler = EveningScheduler(SessionLocal, settings.scheduler_poll_seconds)
+        scheduler.start()
     try:
         yield
     finally:
+        if scheduler is not None:
+            scheduler.stop()
         if worker is not None:
             worker.stop()
 

@@ -16,7 +16,7 @@ export class ApiError extends Error {
   }
 }
 
-type Options = { token?: string; method?: 'GET' | 'POST' | 'PUT'; body?: object }
+type Options = { token?: string; method?: 'GET' | 'POST' | 'PUT' | 'DELETE'; body?: object }
 
 export async function request<T>(path: string, { token, method = 'GET', body }: Options = {}): Promise<T> {
   let response: Response
@@ -98,6 +98,10 @@ const messages: Record<string, string> = {
   'Arrival is too soon for this route': 'К этому времени уже не успеть: с учётом дороги и объезда выезжать нужно было раньше.',
   'No road route between origin and destination': 'По дорогам между стартом и финишем нет маршрута.',
   "Trip does not arrive at the passenger's hub in time": 'Поездка не успевает к вузу пассажира к нужному времени.',
+  'Schedule not found': 'Расписание не найдено — возможно, его уже удалили.',
+  'Schedule end date must not be in the past': 'Дата окончания расписания уже прошла.',
+  'Schedule time is local to Asia/Bishkek and has no offset': 'Время расписания указывается по Бишкеку, без часового пояса.',
+  'Invitation has expired': 'Срок приглашения истёк, место отдано другим. Ваш запрос по-прежнему виден водителям.',
 }
 
 const fields: Record<string, string> = {
@@ -105,7 +109,7 @@ const fields: Record<string, string> = {
   passenger_seats: 'Пассажирских мест', origin_name: 'Откуда', destination_name: 'Куда',
   offered_seats: 'Свободных мест', requested_seats: 'Нужно мест', max_detour_minutes: 'Максимальный объезд',
   departure_at: 'Время отправления', desired_departure_at: 'Желаемое время', arrive_by: 'Время прибытия', longitude: 'Долгота', latitude: 'Широта',
-  max_walk_minutes: 'Готов дойти пешком',
+  max_walk_minutes: 'Готов дойти пешком', weekdays: 'Дни недели', local_time: 'Время', valid_until: 'Действует до',
 }
 
 type ValidationIssue = { type?: string; loc?: (string | number)[]; msg?: string; ctx?: Record<string, unknown> }
@@ -122,6 +126,7 @@ function describeIssue(issue: ValidationIssue): string {
     greater_than_equal: `не меньше ${ctx.ge}`,
     less_than_equal: `не больше ${ctx.le}`,
     literal_error: `допустимо ${String(ctx.expected).replace(' or ', ' или ')}`,
+    too_short: 'выберите хотя бы одно значение',
   }[issue.type || ''] || 'некорректное значение'
   return field ? `${fields[field]}: ${rule}.` : `Проверьте данные: ${rule}.`
 }

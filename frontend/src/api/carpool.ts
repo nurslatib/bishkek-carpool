@@ -1,7 +1,8 @@
 import { request } from './client'
 import type {
-  Booking, BookingInput, Hub, InvitationInput, PassengerMatchResponse, PassengerRequest, Point, SearchInput,
-  SimpleRouteResponse, TokenResponse, Trip, TripInput, TripSearchResponse, User, Vehicle, VehicleInput,
+  Booking, BookingInput, Hub, InvitationInput, PassengerMatchResponse, PassengerRequest, Point, RideSchedule,
+  RideScheduleInput, SearchInput, SimpleRouteResponse, TokenResponse, Trip, TripInput, TripSchedule, TripScheduleInput,
+  TripSearchResponse, User, Vehicle, VehicleInput,
 } from '../types/api'
 
 export const auth = {
@@ -14,6 +15,7 @@ export const auth = {
 export function carpoolApi(token: string) {
   const get = <T>(path: string) => request<T>(path, { token })
   const post = <T>(path: string, body?: object) => request<T>(path, { token, method: 'POST', body })
+  const remove = (path: string) => request<null>(path, { token, method: 'DELETE' })
   return {
     me: () => get<User>('/auth/me'),
     vehicles: () => get<Vehicle[]>('/vehicles?limit=50'),
@@ -38,6 +40,16 @@ export function carpoolApi(token: string) {
     confirm: (id: string) => post<Booking>(`/bookings/${id}/confirm`),
     reject: (id: string) => post<Booking>(`/bookings/${id}/reject`),
     cancelBooking: (id: string) => post<Booking>(`/bookings/${id}/cancel`),
+
+    // Regular rides (ADR 0010): the driver's trips and the passenger's rides.
+    tripSchedules: () => get<TripSchedule[]>('/trip-schedules/me'),
+    createTripSchedule: (data: TripScheduleInput) => post<TripSchedule>('/trip-schedules', data),
+    setTripSchedule: (id: string, active: boolean) => post<TripSchedule>(`/trip-schedules/${id}/${active ? 'resume' : 'pause'}`),
+    deleteTripSchedule: (id: string) => remove(`/trip-schedules/${id}`),
+    rideSchedules: () => get<RideSchedule[]>('/ride-schedules/me'),
+    createRideSchedule: (data: RideScheduleInput) => post<RideSchedule>('/ride-schedules', data),
+    setRideSchedule: (id: string, active: boolean) => post<RideSchedule>(`/ride-schedules/${id}/${active ? 'resume' : 'pause'}`),
+    deleteRideSchedule: (id: string) => remove(`/ride-schedules/${id}`),
   }
 }
 

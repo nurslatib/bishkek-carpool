@@ -1,4 +1,4 @@
-import type { Booking, BookingStatus, GroupReason, Route } from '../types/api'
+import type { Booking, BookingStatus, GroupReason, Route, Weekday } from '../types/api'
 
 // Kyrgyzstan has been on UTC+6 without daylight saving since 2005.
 const zone = 'Asia/Bishkek'
@@ -63,7 +63,7 @@ export function bookingStatusText(booking: Pick<Booking, 'status' | 'initiated_b
     return booking.initiated_by === 'passenger' ? 'Ждём водителя' : 'Приглашение'
   }
   const labels: Record<BookingStatus, string> = {
-    pending: '', confirmed: 'Подтверждено', rejected: 'Отклонено', cancelled: 'Отменено',
+    pending: '', confirmed: 'Подтверждено', rejected: 'Отклонено', cancelled: 'Отменено', expired: 'Истекло',
   }
   return labels[booking.status]
 }
@@ -82,3 +82,15 @@ const rejectedLabels: Record<string, string> = {
   fixed_infeasible: 'подтверждённые пассажиры не помещаются',
 }
 export const rejectedText = (reason: string) => rejectedLabels[reason] || reason
+
+export const weekdayNames = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'] as const
+/** "по будням", "каждый день" or "пн, ср, пт". */
+export function weekdaysText(days: Weekday[]): string {
+  const key = [...days].sort().join('')
+  if (key === '1234567') return 'каждый день'
+  if (key === '12345') return 'по будням'
+  if (key === '67') return 'по выходным'
+  return days.map((day) => weekdayNames[day - 1].toLowerCase()).join(', ')
+}
+/** A schedule's "08:30:00" as "08:30". */
+export const clockText = (localTime: string) => localTime.slice(0, 5)

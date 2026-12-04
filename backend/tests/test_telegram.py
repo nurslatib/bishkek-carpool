@@ -116,7 +116,7 @@ def test_every_notification_kind_has_a_text_without_coordinates() -> None:
         when="3 декабря в 08:30",
         vehicle="Toyota Prius, белый",
     )
-    for kind in NotificationKind:
+    for kind in set(NotificationKind) - {NotificationKind.EVENING_SUMMARY}:
         text = render(kind, context)
         assert "Джал → Восток-5, 3 декабря в 08:30" in text
         assert "74." not in text and "42." not in text
@@ -292,7 +292,7 @@ def test_booking_events_notify_participants_reachable_in_telegram(
     sent: list[tuple[int, str]] = []
 
     class Recorder:
-        def send(self, chat_id: int, text: str) -> Delivery:
+        def send(self, chat_id: int, text: str, buttons=()) -> Delivery:
             sent.append((chat_id, text))
             return Delivery.SENT
 
@@ -332,7 +332,7 @@ def test_failed_deliveries_retry_with_backoff_then_give_up(telegram_client: Test
     db = next(session_iter)
 
     class Flaky:
-        def send(self, chat_id: int, text: str) -> Delivery:
+        def send(self, chat_id: int, text: str, buttons=()) -> Delivery:
             return Delivery.DROP if chat_id == 702 else Delivery.RETRY
 
     now = datetime.now(UTC)

@@ -1,7 +1,12 @@
 """Seats and the combined road route of a trip's accepted passengers.
 
-Shared by bookings (confirmation, invitations), the driver's group proposal and the
-passenger search, so that all of them count seats and detours the same way.
+Shared by bookings (confirmation, invitations), the driver's group proposal, the
+evening run and the passenger search, so that all of them count seats and detours
+the same way.
+
+A booking *holds* its seats when it is confirmed, or when it is an evening
+invitation that has not expired yet (ADR 0010): such a passenger may still accept,
+so the seats and their stops are kept for them.
 """
 
 import uuid
@@ -9,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from geoalchemy2 import Geometry
-from sqlalchemy import cast, func, select
+from sqlalchemy import and_, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -21,31 +26,42 @@ from app.services.group_planning import BookedRide, GroupPlan, fixed_candidate, 
 from app.services.routing import RouteMetrics, RoutingProvider, RoutingUnavailable
 
 
-def confirmed_seats():
-    """Correlated subquery: seats already confirmed on the enclosing ``Trip`` row."""
+def holds_seats():
+    """Condition on ``Booking``: confirmed, or an evening invitation not yet expired."""
+    return or_(
+        Booking.status == BookingStatus.CONFIRMED,
+        and_(Booking.status == BookingStatus.PENDING, Booking.expires_at > func.now()),
+    )
+
+
+def held_seats():
+    """Correlated subquery: seats held on the enclosing ``Trip`` row."""
     return (
         select(func.coalesce(func.sum(Booking.requested_seats), 0))
-        .where(Booking.trip_id == Trip.id, Booking.status == BookingStatus.CONFIRMED)
+        .where(Booking.trip_id == Trip.id, holds_seats())
         .scalar_subquery()
     )
 
 
-def taken_seats(db: Session, trip_id: uuid.UUID) -> int:
+def _held(trip_id: uuid.UUID, excluding: uuid.UUID | None):
+    conditions = [Booking.trip_id == trip_id, holds_seats()]
+    if excluding is not None:
+        conditions.append(Booking.id != excluding)
+    return conditions
+
+
+def taken_seats(db: Session, trip_id: uuid.UUID, excluding: uuid.UUID | None = None) -> int:
     return db.scalar(
         select(func.coalesce(func.sum(Booking.requested_seats), 0)).where(
-            Booking.trip_id == trip_id, Booking.status == BookingStatus.CONFIRMED
+            *_held(trip_id, excluding)
         )
     )
 
 
-def confirmed_booking_ids(db: Session, trip_id: uuid.UUID) -> set[uuid.UUID]:
-    return set(
-        db.scalars(
-            select(Booking.id).where(
-                Booking.trip_id == trip_id, Booking.status == BookingStatus.CONFIRMED
-            )
-        )
-    )
+def held_booking_ids(
+    db: Session, trip_id: uuid.UUID, excluding: uuid.UUID | None = None
+) -> set[uuid.UUID]:
+    return set(db.scalars(select(Booking.id).where(*_held(trip_id, excluding))))
 
 
 def _rides_query():
@@ -76,10 +92,9 @@ def _ride(row: tuple) -> BookedRide:
     )
 
 
-def confirmed_rides(db: Session, trip_id: uuid.UUID) -> list[BookedRide]:
-    rows = db.execute(
-        _rides_query().where(Booking.trip_id == trip_id, Booking.status == BookingStatus.CONFIRMED)
-    )
+def held_rides(db: Session, trip_id: uuid.UUID) -> list[BookedRide]:
+    """Passengers the trip's route must keep: confirmed ones and live evening invitations."""
+    rows = db.execute(_rides_query().where(*_held(trip_id, None)))
     return [_ride(row) for row in rows]
 
 

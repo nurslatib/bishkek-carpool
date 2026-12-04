@@ -1,5 +1,5 @@
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from fastapi import HTTPException, status
 from geoalchemy2 import Geometry, WKTElement
@@ -47,9 +47,32 @@ def serialize_trip(row: tuple) -> TripResponse:
         arrive_by=trip.arrive_by,
         offered_seats=trip.offered_seats,
         max_detour_minutes=trip.max_detour_minutes,
+        auto_invite=trip.auto_invite,
+        schedule_id=trip.schedule_id,
         status=trip.status,
         created_at=trip.created_at,
     )
+
+
+def unavailable_router() -> HTTPException:
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE, "Road router is unavailable; try again later"
+    )
+
+
+def direct_route(provider: RoutingProvider | None, origin: Point, destination: Point):
+    """The road route between a trip's ends; 503 without a router, 422 without a road."""
+    if provider is None:
+        raise unavailable_router()
+    try:
+        route = provider.route((origin, destination))
+    except RoutingUnavailable as exc:
+        raise unavailable_router() from exc
+    if route is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "No road route between origin and destination"
+        )
+    return route
 
 
 def _departure_for(
@@ -64,20 +87,7 @@ def _departure_for(
     Every later check keeps the combined route within ``max_detour_minutes`` of the
     direct one, so any accepted group of passengers arrives in time (ADR 0008).
     """
-    if provider is None:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, "Road router is unavailable; try again later"
-        )
-    try:
-        route = provider.route((origin, destination))
-    except RoutingUnavailable as exc:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, "Road router is unavailable; try again later"
-        ) from exc
-    if route is None:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT, "No road route between origin and destination"
-        )
+    route = direct_route(provider, origin, destination)
     latest = arrive_by - timedelta(seconds=route.duration_s, minutes=max_detour_minutes)
     return latest.replace(second=0, microsecond=0)
 
@@ -87,6 +97,9 @@ def create_trip(
     driver_id: uuid.UUID,
     data: TripCreateRequest,
     provider: RoutingProvider | None = None,
+    *,
+    schedule_id: uuid.UUID | None = None,
+    schedule_date: date | None = None,
 ) -> TripResponse:
     now = datetime.now(UTC)
     if data.departure_at is not None and data.departure_at <= now:
@@ -136,6 +149,9 @@ def create_trip(
         arrive_by=data.arrive_by,
         offered_seats=data.offered_seats,
         max_detour_minutes=data.max_detour_minutes,
+        auto_invite=data.auto_invite,
+        schedule_id=schedule_id,
+        schedule_date=schedule_date,
         status=TripStatus.ACTIVE,
     )
     db.add(trip)

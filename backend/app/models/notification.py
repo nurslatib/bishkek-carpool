@@ -19,6 +19,8 @@ class NotificationKind(StrEnum):
     CANCELLED_BY_DRIVER = "cancelled_by_driver"  # to the passenger
     CANCELLED_BY_PASSENGER = "cancelled_by_passenger"  # to the driver
     TRIP_CANCELLED = "trip_cancelled"  # to the passenger
+    # About a trip rather than a booking (ADR 0010).
+    EVENING_SUMMARY = "evening_summary"  # to the driver
 
 
 class NotificationStatus(StrEnum):
@@ -30,9 +32,9 @@ class NotificationStatus(StrEnum):
 class Notification(Base):
     """A bot message waiting to be sent (ADR 0007).
 
-    Written in the transaction that changes the booking. It stores no text: the
-    message is built from the booking when it is sent, so names and places are not
-    copied here.
+    Written in the transaction that changes the booking (or, for the evening summary,
+    in the run's transaction for the trip). It stores no text: the message is built
+    from the booking or trip when it is sent, so names and places are not copied here.
     """
 
     __tablename__ = "notifications"
@@ -41,6 +43,10 @@ class Notification(Base):
             "status IN ('pending', 'sent', 'failed')", name="notification_status_valid"
         ),
         CheckConstraint("attempts >= 0", name="notification_attempts_valid"),
+        # A message is about one booking or, for the evening summary, one trip.
+        CheckConstraint(
+            "(booking_id IS NULL) <> (trip_id IS NULL)", name="notification_one_subject"
+        ),
         Index(
             "ix_notifications_due",
             "next_attempt_at",
@@ -52,8 +58,12 @@ class Notification(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), index=True, nullable=False
     )
-    booking_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("bookings.id", ondelete="RESTRICT"), nullable=False
+    booking_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("bookings.id", ondelete="RESTRICT")
+    )
+    trip_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("trips.id", ondelete="RESTRICT", name="notifications_trip_id_fkey"),
     )
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(

@@ -33,6 +33,10 @@ export type Trip = {
   arrive_by: string | null
   offered_seats: number
   max_detour_minutes: number
+  /** The evening run may invite matching passengers on the driver's behalf (ADR 0010). */
+  auto_invite: boolean
+  /** Set for a trip created from the driver's regular schedule. */
+  schedule_id: string | null
   status: TripStatus
   created_at: string
 }
@@ -49,6 +53,7 @@ export type TripInput = {
   arrive_by?: string
   offered_seats: number
   max_detour_minutes: number
+  auto_invite?: boolean
 }
 
 /** Each end is a point or a hub; a ride to a hub gives `arrive_by`, any other `desired_departure_at`. */
@@ -107,10 +112,13 @@ export type PassengerRequest = {
   requested_seats: number
   max_walk_minutes: WalkMinutes
   status: PassengerRequestStatus
+  /** Set for a request created from the passenger's regular schedule. */
+  schedule_id: string | null
   created_at: string
 }
 
-export type BookingStatus = 'pending' | 'confirmed' | 'rejected' | 'cancelled'
+/** `expired`: an evening invitation nobody accepted in time (ADR 0010). */
+export type BookingStatus = 'pending' | 'confirmed' | 'rejected' | 'cancelled' | 'expired'
 export type BookingInitiator = 'passenger' | 'driver'
 export type BookingRef = { id: string; status: BookingStatus; initiated_by: BookingInitiator }
 export type Booking = {
@@ -127,6 +135,8 @@ export type Booking = {
   detour_minutes: number | null
   detour_distance_m: number | null
   routing_checked_at: string | null
+  /** Evening invitations only: accept by then, or the invitation expires and frees the seat. */
+  expires_at: string | null
   created_at: string
   updated_at: string
   trip: {
@@ -202,3 +212,47 @@ export type Hub = {
   /** Rides from the hub by their pickup or departure time, the next 24 hours. */
   departures: HubSlot[]
 }
+
+/** ISO weekday: 1 = Monday … 7 = Sunday. */
+export type Weekday = 1 | 2 | 3 | 4 | 5 | 6 | 7
+export type ScheduleStatus = 'active' | 'paused'
+/**
+ * A regular ride in one direction (ADR 0010). `local_time` ("08:30:00") is Bishkek time:
+ * the departure or pickup, or the arrival deadline when the ride ends at a hub.
+ */
+type Recurrence = {
+  weekdays: Weekday[]
+  local_time: string
+  valid_until: string | null
+}
+type ScheduleState = Recurrence & {
+  id: string
+  status: ScheduleStatus
+  created_at: string
+  /** The next ride of an active schedule. */
+  next_at: string | null
+}
+export type TripSchedule = ScheduleState & {
+  driver_id: string
+  vehicle_id: string
+  origin: Point
+  destination: Point
+  origin_name: string
+  destination_name: string
+  origin_hub_id: string | null
+  destination_hub_id: string | null
+  offered_seats: number
+  max_detour_minutes: number
+  auto_invite: boolean
+}
+export type RideSchedule = ScheduleState & {
+  passenger_id: string
+  pickup: Point
+  dropoff: Point
+  pickup_hub_id: string | null
+  dropoff_hub_id: string | null
+  requested_seats: number
+  max_walk_minutes: WalkMinutes
+}
+export type TripScheduleInput = Omit<TripInput, 'departure_at' | 'arrive_by'> & Partial<Recurrence> & Pick<Recurrence, 'weekdays' | 'local_time'>
+export type RideScheduleInput = Omit<SearchInput, 'desired_departure_at' | 'arrive_by'> & Partial<Recurrence> & Pick<Recurrence, 'weekdays' | 'local_time'>

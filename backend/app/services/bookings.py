@@ -27,8 +27,8 @@ from app.services.passenger_requests import request_moment, request_projection, 
 from app.services.routing import RoutingProvider, RoutingUnavailable, assess_route, road_route
 from app.services.trip_plan import (
     booking_ride,
-    confirmed_booking_ids,
-    confirmed_rides,
+    held_booking_ids,
+    held_rides,
     route_with_rides,
     taken_seats,
 )
@@ -36,6 +36,7 @@ from app.services.trips import get_trip, point_wkt, serialize_trip, trip_project
 from app.services.virtual_stops import walk_limit_seconds
 
 TRIP_CHANGED = "Confirmed passengers of the trip changed meanwhile; retry"
+INVITATION_EXPIRED = "Invitation has expired"
 
 
 def booking_projection():
@@ -104,6 +105,7 @@ def serialize_booking(row: tuple) -> BookingResponse:
         detour_minutes=booking.detour_minutes,
         detour_distance_m=booking.detour_distance_m,
         routing_checked_at=booking.routing_checked_at,
+        expires_at=booking.expires_at,
         created_at=booking.created_at,
         updated_at=booking.updated_at,
         trip=BookingTrip(
@@ -393,7 +395,8 @@ def create_invitation(
     if dropoff != request.dropoff:
         _check_walk(walking_provider, dropoff, request.dropoff, walk_limit, pickup=False)
 
-    others = confirmed_rides(db, trip.id)
+    # Passengers holding seats stay in the route: confirmed and live evening invitations.
+    others = held_rides(db, trip.id)
     invited = BookedRide(
         id=request.id,
         pickup=pickup,
@@ -424,7 +427,7 @@ def create_invitation(
         raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is not active")
     if _request_matched(db, request.id):
         raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is already matched")
-    if confirmed_booking_ids(db, trip.id) != {ride.id for ride in others}:
+    if held_booking_ids(db, trip.id) != {ride.id for ride in others}:
         raise HTTPException(status.HTTP_409_CONFLICT, TRIP_CHANGED)
     if taken_seats(db, trip.id) + request.requested_seats > locked_trip.offered_seats:
         raise HTTPException(status.HTTP_409_CONFLICT, "Not enough free seats on the trip")
@@ -527,12 +530,12 @@ def confirm_booking(
     provider: RoutingProvider | None,
 ) -> BookingResponse:
     trip_id = _accessible_trip_id(db, booking_id, user_id, deciding=True)
-    # With a router, the driver's route through every confirmed passenger must stay
+    # With a router, the driver's route through every passenger holding seats must stay
     # within the trip's limits. It is computed before locking and the set of
-    # confirmed passengers it was computed for is re-checked under the lock.
+    # passengers it was computed for is re-checked under the lock.
     checked_ids = None
     if provider is not None:
-        others = [ride for ride in confirmed_rides(db, trip_id) if ride.id != booking_id]
+        others = [ride for ride in held_rides(db, trip_id) if ride.id != booking_id]
         checked_ids = {ride.id for ride in others}
         if others:
             snapshot = serialize_trip(db.execute(trip_projection().where(Trip.id == trip_id)).one())
@@ -553,9 +556,18 @@ def confirm_booking(
     _require_open_trip(trip.status, trip.departure_at)
     if booking.status != BookingStatus.PENDING:
         raise HTTPException(status.HTTP_409_CONFLICT, "Booking is not pending")
-    if taken_seats(db, trip.id) + booking.requested_seats > trip.offered_seats:
+    if booking.expires_at is not None and booking.expires_at <= datetime.now(UTC):
+        raise HTTPException(status.HTTP_409_CONFLICT, INVITATION_EXPIRED)
+    # A live evening invitation already holds its own seats: do not count them twice.
+    if (
+        taken_seats(db, trip.id, excluding=booking.id) + booking.requested_seats
+        > trip.offered_seats
+    ):
         raise HTTPException(status.HTTP_409_CONFLICT, "Not enough seats")
-    if checked_ids is not None and confirmed_booking_ids(db, trip.id) != checked_ids:
+    if (
+        checked_ids is not None
+        and held_booking_ids(db, trip.id, excluding=booking.id) != checked_ids
+    ):
         raise HTTPException(status.HTTP_409_CONFLICT, TRIP_CHANGED)
     if booking.passenger_request_id is not None and _request_matched(
         db, booking.passenger_request_id, except_booking=booking.id

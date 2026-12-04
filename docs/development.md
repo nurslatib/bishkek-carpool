@@ -6,6 +6,9 @@
 
 Remote подключается вручную командами из README. CI рассчитан на GitHub Actions, но не требует создания GitHub-репозитория. Он проверяет backend (Ruff, Alembic на PostGIS, pytest) и frontend (`npm ci`, затем `npm run build`: проверка типов `tsc` и production-сборка Vite). Перед изменением зависимостей frontend обновляйте `package-lock.json` через `npm install`: `npm ci` в CI и Dockerfile откажется работать с рассинхронизированным lock-файлом. `.gitattributes` фиксирует LF-переводы строк, потому что контейнеры и CI работают в Linux.
 
+## Вечерний подбор локально
+
+В Compose планировщик включён (`SCHEDULER_ENABLED=true`): в 20:00 по Бишкеку он подбирает попутчиков на завтра ([ADR 0010](decisions/0010-schedules-and-evening-matching.md)). Чтобы не ждать вечера, запустите подбор вручную в контейнере: `docker compose exec backend python -m app.evening_match --date <ГГГГ-ММ-ДД>` (без `--date` — на завтра); повторить уже завершённый прогон — `--force`. Время проще сдвинуть настройкой `EVENING_MATCH_TIME` в корневом `.env` и `docker compose up -d backend`. Процесс backend вне Compose планировщик не запускает, пока не задано `SCHEDULER_ENABLED=true`.
 
 ## Telegram Mini App локально
 

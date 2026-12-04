@@ -37,6 +37,9 @@ export function BookingCard({ booking, viewer, busy, note, onShow, onConfirm, on
     <span>{seatsText(booking.requested_seats)}{booking.route_quality === 'road_checked' && booking.detour_minutes != null
       ? ` · объезд водителя +${minutesText(booking.detour_minutes)}` : ' · дорога не проверена'}</span>
     {trip.status !== 'active' && <span className="warning-text">Поездка отменена водителем</span>}
+    {booking.status === 'pending' && booking.expires_at && <span className="walk-line">{viewer === 'passenger'
+      ? `Ответьте до ${formatClock(booking.expires_at)} — потом приглашение истечёт и место отдадут другим`
+      : `Ждём ответа до ${formatClock(booking.expires_at)}; без ответа место освободится`}</span>}
     {note && <span>{note}</span>}
     <div className="item-actions">
       <button type="button" className="secondary" onClick={() => onShow(booking)}>На карте</button>

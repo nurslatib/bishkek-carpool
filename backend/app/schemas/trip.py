@@ -41,6 +41,8 @@ class TripCreateRequest(BaseModel):
     arrive_by: datetime | None = None
     offered_seats: int = Field(ge=1, le=8)
     max_detour_minutes: int = Field(default=15, ge=0, le=120)
+    # The evening run may invite matching passengers on the driver's behalf (ADR 0010).
+    auto_invite: bool = True
 
     @field_validator("origin_name", "destination_name")
     @classmethod
@@ -87,6 +89,9 @@ class TripResponse(BaseModel):
     arrive_by: datetime | None = None
     offered_seats: int
     max_detour_minutes: int
+    auto_invite: bool = True
+    # Set for a trip created from the driver's regular schedule (ADR 0010).
+    schedule_id: uuid.UUID | None = None
     status: TripStatus
     created_at: datetime
 

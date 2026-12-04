@@ -1,4 +1,5 @@
 import re
+from datetime import time
 from functools import lru_cache
 from urllib.parse import urlsplit
 
@@ -42,6 +43,14 @@ class Settings(BaseSettings):
     telegram_mini_app_url: str = ""
     telegram_timeout_seconds: float = Field(default=5, gt=0, le=30)
     notification_poll_seconds: float = Field(default=5, ge=1, le=300)
+    # Schedules and the evening batch matching (ADR 0010). The scheduler thread runs
+    # the evening run and expires invitations; it is off unless enabled, e.g. in tests.
+    scheduler_enabled: bool = False
+    scheduler_poll_seconds: float = Field(default=30, ge=1, le=600)
+    # Local Asia/Bishkek time of the evening run for the next day.
+    evening_match_time: time = time(20, 0)
+    # How long an evening invitation holds its seats waiting for the passenger.
+    evening_invitation_minutes: int = Field(default=180, ge=15, le=720)
 
     @model_validator(mode="after")
     def validate_auth_settings(self) -> "Settings":
@@ -75,6 +84,8 @@ class Settings(BaseSettings):
             raise ValueError("TELEGRAM_API_BASE_URL must use HTTPS outside local development")
         if self.telegram_mini_app_url and urlsplit(self.telegram_mini_app_url).scheme != "https":
             raise ValueError("TELEGRAM_MINI_APP_URL must be an HTTPS link")
+        if self.evening_match_time.tzinfo is not None:
+            raise ValueError("EVENING_MATCH_TIME is a local Asia/Bishkek time without an offset")
         return self
 
     @property
