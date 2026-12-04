@@ -9,6 +9,7 @@ import {
   bishkekInputValue, bookingStatusText, formatClock, formatTime, groupReasonText, kmText, minutesText,
   passengersText, rejectedText, routeText, seatsText, toIsoInstant,
 } from '../lib/format'
+import { hubName } from '../lib/hubs'
 import { bookingPins, passengerPins, tripPins } from '../lib/pins'
 import { keepIfEqual } from '../lib/state'
 import type { Booking, BookingRef, PassengerMatch, PassengerMatchResponse, Trip, Vehicle } from '../types/api'
@@ -16,8 +17,12 @@ import type { Booking, BookingRef, PassengerMatch, PassengerMatchResponse, Trip,
 const keys: PointKey[] = ['origin', 'destination']
 const recentMs = 3 * 60 * 60_000
 const tripStatusText = { active: 'активна', cancelled: 'отменена', completed: 'завершена' } as const
+const tripTimeText = (trip: Trip) =>
+  `${formatTime(trip.departure_at)}${trip.arrive_by ? ` · прибытие к ${formatClock(trip.arrive_by)}` : ''}`
 
-export function DriverPanel({ api, run, busy, tab, setTab, points, setPoint, selected, setSelected, showScene, setNotice }: PanelProps) {
+export function DriverPanel({
+  api, run, busy, tab, setTab, points, setPoint, hubs, hubIds, setHub, selected, setSelected, showScene, setNotice,
+}: PanelProps) {
   const [vehicles, setVehicles] = useState<Vehicle[]>([])
   const [trips, setTrips] = useState<Trip[]>([])
   const [incoming, setIncoming] = useState<Booking[]>([])
@@ -47,6 +52,10 @@ export function DriverPanel({ api, run, busy, tab, setTab, points, setPoint, sel
   useEffect(() => { if (tab === 'mine') refresh() }, [tab, refresh])
 
   const vehicle = vehicles.find((item) => item.id === vehicleId) ?? vehicles[0] ?? null
+  // A trip to a hub is published by its arrival time; the departure is derived (ADR 0008).
+  const originHub = hubName(hubs, hubIds.origin)
+  const destinationHub = hubName(hubs, hubIds.destination)
+  const toHub = hubIds.destination !== null
   const now = Date.now()
   const upcoming = trips
     .filter((trip) => trip.status === 'active' && Date.parse(trip.departure_at) > now - recentMs)
@@ -124,14 +133,19 @@ export function DriverPanel({ api, run, busy, tab, setTab, points, setPoint, sel
     await run(async () => {
       if (!vehicle) throw new Error('Сначала добавьте автомобиль.')
       const trip = await api.createTrip({
-        vehicle_id: vehicle.id, origin: points.origin, destination: points.destination,
-        origin_name: originName.trim(), destination_name: destinationName.trim(), departure_at: toIsoInstant(time),
+        vehicle_id: vehicle.id,
+        ...(hubIds.origin ? { origin_hub_id: hubIds.origin } : { origin: points.origin, origin_name: originName.trim() }),
+        ...(hubIds.destination
+          ? { destination_hub_id: hubIds.destination, arrive_by: toIsoInstant(time) }
+          : { destination: points.destination, destination_name: destinationName.trim(), departure_at: toIsoInstant(time) }),
         offered_seats: Math.min(seats, vehicle.passenger_seats), max_detour_minutes: maxDetour,
       })
       await load()
       setTripId(trip.id)
       setTab('mine')
-      setNotice('Поездка опубликована: пассажиры увидят её в поиске.')
+      setNotice(trip.arrive_by
+        ? `Поездка опубликована. Выезд в ${formatClock(trip.departure_at)} — так вы будете у ${trip.destination_name} к ${formatClock(trip.arrive_by)} даже с объездом за попутчиками.`
+        : 'Поездка опубликована: пассажиры увидят её в поиске.')
       await findPassengers(trip)
     })
   }
@@ -205,12 +219,17 @@ export function DriverPanel({ api, run, busy, tab, setTab, points, setPoint, sel
 
       <form className="card" onSubmit={publish}>
         <div className="card-heading">Маршрут поездки</div>
-        <PointFields keys={keys} points={points} selected={selected} onSelect={setSelected} onChange={setPoint} />
+        <PointFields keys={keys} points={points} selected={selected} onSelect={setSelected} onChange={setPoint} hubs={hubs} hubIds={hubIds} onHub={setHub} />
         <div className="field-pair">
-          <label className="form-field">Откуда<input required minLength={2} maxLength={120} placeholder="мкр. Асанбай" value={originName} onChange={(event) => setOriginName(event.target.value)} /></label>
-          <label className="form-field">Куда<input required minLength={2} maxLength={120} placeholder="КГТУ" value={destinationName} onChange={(event) => setDestinationName(event.target.value)} /></label>
+          <label className="form-field">Откуда{originHub
+            ? <input disabled value={originHub} />
+            : <input required minLength={2} maxLength={120} placeholder="мкр. Асанбай" value={originName} onChange={(event) => setOriginName(event.target.value)} />}</label>
+          <label className="form-field">Куда{destinationHub
+            ? <input disabled value={destinationHub} />
+            : <input required minLength={2} maxLength={120} placeholder="ул. Токтогула, 125" value={destinationName} onChange={(event) => setDestinationName(event.target.value)} />}</label>
         </div>
-        <label className="form-field">Отправление · время Бишкека<input required type="datetime-local" value={time} onChange={(event) => setTime(event.target.value)} /></label>
+        <label className="form-field">{toHub ? 'Приехать к' : 'Отправление'} · время Бишкека<input required type="datetime-local" value={time} onChange={(event) => setTime(event.target.value)} /></label>
+        {toHub && <p className="hint">Время выезда посчитаем сами: дорога плюс ваш запас на объезд — так вы успеете к сроку, даже забрав всех попутчиков.</p>}
         <div className="field-pair">
           <label className="form-field">Свободных мест<input required type="number" min={1} max={vehicle?.passenger_seats ?? 8} value={seats} onChange={(event) => setSeats(Number(event.target.value))} /></label>
           <label className="form-field">Объезд до, мин<input required type="number" min={0} max={120} value={maxDetour} onChange={(event) => setMaxDetour(Number(event.target.value))} /></label>
@@ -228,7 +247,7 @@ export function DriverPanel({ api, run, busy, tab, setTab, points, setPoint, sel
           const pending = incoming.filter((booking) => booking.trip_id === trip.id && waiting(booking)).length
           return <button type="button" key={trip.id} className={`trip-row ${trip.id === selectedTrip?.id ? 'selected' : ''}`} onClick={() => setTripId(trip.id)}>
             <strong>{trip.origin_name} → {trip.destination_name}</strong>
-            <span>{formatTime(trip.departure_at)} · занято {takenSeats(trip)} из {trip.offered_seats}</span>
+            <span>{tripTimeText(trip)} · занято {takenSeats(trip)} из {trip.offered_seats}</span>
             {pending > 0 && <span className="badge" aria-label={`новых заявок: ${pending}`}>{pending}</span>}
           </button>
         })}
@@ -236,7 +255,7 @@ export function DriverPanel({ api, run, busy, tab, setTab, points, setPoint, sel
 
       {selectedTrip && <section className="card">
         <div className="card-heading">{selectedTrip.origin_name} → {selectedTrip.destination_name}</div>
-        <p className="hint">{formatTime(selectedTrip.departure_at)} · свободно {seatsText(selectedTrip.offered_seats - takenSeats(selectedTrip))} из {selectedTrip.offered_seats} · объезд до {minutesText(selectedTrip.max_detour_minutes)}</p>
+        <p className="hint">{tripTimeText(selectedTrip)} · свободно {seatsText(selectedTrip.offered_seats - takenSeats(selectedTrip))} из {selectedTrip.offered_seats} · объезд до {minutesText(selectedTrip.max_detour_minutes)}</p>
         <div className="item-actions">
           <button type="button" className="secondary accept" disabled={busy} onClick={() => run(() => findPassengers(selectedTrip))}>Подобрать пассажиров</button>
           <button type="button" className="secondary danger" disabled={busy} onClick={() => cancelTrip(selectedTrip)}>Отменить поездку</button>
@@ -260,7 +279,9 @@ export function DriverPanel({ api, run, busy, tab, setTab, points, setPoint, sel
             <strong>Пассажир {index + 1} · {seatsText(match.request.requested_seats)}</strong>
             {ref && <span className={`chip ${ref.status}${ref.status === 'pending' && ref.initiated_by === 'passenger' ? ' action' : ''}`}>{bookingStatusText(ref, 'driver')}</span>}
           </div>
-          <span>Посадка ≈ в {match.pickup_eta_at ? formatClock(match.pickup_eta_at) : '—'} · хочет в {formatClock(match.request.desired_departure_at)}</span>
+          <span>Посадка ≈ в {match.pickup_eta_at ? formatClock(match.pickup_eta_at) : '—'} · {match.request.desired_departure_at
+            ? `хочет в ${formatClock(match.request.desired_departure_at)}`
+            : `успеть к ${formatClock(match.request.arrive_by ?? '')}`}</span>
           {match.walking_minutes != null && match.walking_minutes >= 0.5 && <span>Высадка у вашего маршрута, дальше пешком {minutesText(match.walking_minutes)}</span>}
           <div className="item-actions">
             {!isOpen(ref) && <button type="button" className="secondary accept" disabled={busy} onClick={() => invite(selectedTrip, match)}>Пригласить</button>}
@@ -276,7 +297,7 @@ export function DriverPanel({ api, run, busy, tab, setTab, points, setPoint, sel
         <summary>Прошедшие и отменённые поездки · {past.length}</summary>
         {past.map((trip) => <div className="item" key={trip.id}>
           <strong>{trip.origin_name} → {trip.destination_name}</strong>
-          <span>{formatTime(trip.departure_at)} · {tripStatusText[trip.status]}</span>
+          <span>{tripTimeText(trip)} · {tripStatusText[trip.status]}</span>
         </div>)}
       </details>}
     </>}

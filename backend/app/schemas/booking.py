@@ -35,6 +35,8 @@ class BookingTrip(BaseModel):
     origin_name: str
     destination_name: str
     departure_at: datetime
+    # Trips to a hub: the driver is there by then at the latest.
+    arrive_by: datetime | None = None
     status: TripStatus
     driver_name: str
     vehicle_make_model: str

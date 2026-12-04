@@ -25,29 +25,50 @@ export type Trip = {
   destination: Point
   origin_name: string
   destination_name: string
+  /** For a trip to a hub it is derived from `arrive_by` (ADR 0008). */
   departure_at: string
+  origin_hub_id: string | null
+  destination_hub_id: string | null
+  /** Set exactly for trips to a hub: the driver is there by then at the latest. */
+  arrive_by: string | null
   offered_seats: number
   max_detour_minutes: number
   status: TripStatus
   created_at: string
 }
+/** Each end is a point (with a name) or a hub; a trip to a hub gives `arrive_by`, any other `departure_at`. */
 export type TripInput = {
   vehicle_id: string
-  origin: Point
-  destination: Point
-  origin_name: string
-  destination_name: string
-  departure_at: string
+  origin?: Point
+  origin_hub_id?: string
+  destination?: Point
+  destination_hub_id?: string
+  origin_name?: string
+  destination_name?: string
+  departure_at?: string
+  arrive_by?: string
   offered_seats: number
   max_detour_minutes: number
 }
 
-export type SearchInput = { pickup: Point; dropoff: Point; desired_departure_at: string; requested_seats: number }
+/** Each end is a point or a hub; a ride to a hub gives `arrive_by`, any other `desired_departure_at`. */
+export type SearchInput = {
+  pickup?: Point
+  pickup_hub_id?: string
+  dropoff?: Point
+  dropoff_hub_id?: string
+  desired_departure_at?: string
+  arrive_by?: string
+  requested_seats: number
+}
 export type TripMatch = {
   trip: Trip
   pickup_distance_m: number
   dropoff_distance_m: number
-  departure_difference_minutes: number
+  /** Rides with a pickup time. */
+  departure_difference_minutes: number | null
+  /** Rides to a hub: how much earlier than the deadline the trip arrives. */
+  arrival_difference_minutes: number | null
   quality: RouteQuality
   routing_checked: boolean
   detour_minutes: number | null
@@ -66,9 +87,17 @@ export type TripSearchResponse = {
 }
 
 export type PassengerRequestStatus = 'active' | 'cancelled'
-export type PassengerRequest = SearchInput & {
+export type PassengerRequest = {
   id: string
   passenger_id: string
+  pickup: Point
+  dropoff: Point
+  pickup_hub_id: string | null
+  dropoff_hub_id: string | null
+  /** Exactly one of the two times is set: a deadline for rides to a hub. */
+  desired_departure_at: string | null
+  arrive_by: string | null
+  requested_seats: number
   status: PassengerRequestStatus
   created_at: string
 }
@@ -96,6 +125,7 @@ export type Booking = {
     origin_name: string
     destination_name: string
     departure_at: string
+    arrive_by: string | null
     status: TripStatus
     driver_name: string
     vehicle_make_model: string
@@ -144,3 +174,19 @@ export type PassengerMatchResponse = {
 }
 
 export type SimpleRouteResponse = { quality: RouteQuality; reason: 'router_unavailable' | 'no_route' | null; route: Route | null }
+
+export type HubKind = 'university' | 'business_center'
+/** Open demand in a half-hour slot starting at `at`: unmatched riders' seats and free seats of trips. */
+export type HubSlot = { at: string; passengers: number; free_seats: number }
+export type Hub = {
+  id: string
+  code: string
+  name: string
+  short_name: string
+  kind: HubKind
+  location: Point
+  /** Rides to the hub by their deadline, the next 24 hours. */
+  arrivals: HubSlot[]
+  /** Rides from the hub by their pickup or departure time, the next 24 hours. */
+  departures: HubSlot[]
+}

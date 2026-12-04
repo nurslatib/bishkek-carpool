@@ -11,6 +11,7 @@
 - `POST /api/v1/auth/login` → JSON с `email`, `password`; возвращает Bearer JWT на 30 минут.
 - `POST /api/v1/auth/telegram` → JSON с `init_data` — строкой подписанных данных запуска Telegram Mini App как есть (`Telegram.WebApp.initData`, в адресе страницы — `#tgWebAppData`). Возвращает тот же Bearer JWT; при первом входе создаёт пользователя по Telegram-id. Неверная подпись, устаревшая `auth_date` или повтор полей — `401`; сервер без `TELEGRAM_BOT_TOKEN` — `503`.
 - `GET /api/v1/auth/me` → текущий пользователь (Bearer); у пользователя, пришедшего из Telegram, `email: null`.
+- `GET /api/v1/hubs` → активные хабы (вузы) и открытый спрос у них на ближайшие сутки (Bearer); см. раздел «Хабы и время прибытия».
 - `POST /api/v1/vehicles`, `GET /api/v1/vehicles`, `GET/PUT /api/v1/vehicles/{id}` → свои автомобили.
 - `POST /api/v1/trips`, `GET /api/v1/trips/me`, `GET /api/v1/trips/{id}`, `POST /api/v1/trips/{id}/cancel` → свои поездки.
 - `POST /api/v1/trips/search` → предварительный/дорожный подбор активных поездок других водителей (Bearer).
@@ -97,9 +98,51 @@
 
 `dropoff` необязателен: это точка высадки на маршруте водителя из группового подбора (`selected_dropoff`); без него используется высадка из заявки. Ответ `201` — бронь `pending` с `initiated_by: "driver"`; посадка берётся из заявки. Нужен настроенный автомобильный маршрутизатор, а для `dropoff` в стороне от цели пассажира — ещё и пешеходный (иначе `503`); пешком до цели не дольше `MATCHING_WALKING_LIMIT_SECONDS`, иначе `422`. Маршрут через всех подтверждённых пассажиров и приглашённого должен укладываться в те же лимиты, иначе `422`. Заявка уже подтверждена в другой поездке, неактивна или у пассажира уже есть активная бронь на эту поездку — `409`; собственная заявка — `422`; чужая поездка — `404`. Объезд приглашения (`detour_minutes`, `detour_distance_m`) относится ко всему маршруту с подтверждёнными пассажирами на момент проверки.
 
+## Хабы и время прибытия
+
+Хаб — общая точка многих поездок, сейчас пять вузов Бишкека ([ADR 0008](decisions/0008-hubs.md)). `GET /api/v1/hubs` возвращает список с полями `id`, `code`, `name`, `short_name`, `kind` (`university` или `business_center`), `location` и двумя списками интервалов `arrivals` (к хабу, по сроку прибытия) и `departures` (из хаба, по времени посадки или выезда). Интервал — `{"at": начало получаса, "passengers": места в неподобранных активных запросах, "free_seats": свободные места в активных поездках}`; не больше шести интервалов на направление, горизонт — 24 часа. Пустые интервалы не возвращаются.
+
+Каждый конец поездки (`origin`/`destination`) и запроса пассажира (`pickup`/`dropoff`) задаётся **либо** точкой, **либо** `*_hub_id`. Для хаба точку и название подставляет backend; `origin_name`/`destination_name` нужны только для точек. Ответы поездки, запроса и брони возвращают обе формы: точку и `*_hub_id` (или `null`).
+
+Время зависит от того, куда едут:
+
+- **к хабу** — `arrive_by`, к какому времени быть у хаба (поездка водителя и запрос или поиск пассажира);
+- **иначе** — `departure_at` у поездки и `desired_departure_at` у пассажира, как раньше.
+
+Пример поездки к хабу. `departure_at` в запросе не передаётся: backend вычисляет его как `arrive_by` минус дорожное время до хаба минус `max_detour_minutes` и возвращает в ответе.
+
+```json
+{
+  "vehicle_id": "UUID_ВАШЕГО_АВТОМОБИЛЯ",
+  "origin": {"longitude": 74.569, "latitude": 42.8775},
+  "origin_name": "Джал",
+  "destination_hub_id": "UUID_ХАБА_ИЗ_GET_HUBS",
+  "arrive_by": "2026-12-04T08:50:00+06:00",
+  "offered_seats": 3,
+  "max_detour_minutes": 15
+}
+```
+
+Пример поиска (и запроса пассажира) к хабу:
+
+```json
+{
+  "pickup": {"longitude": 74.582, "latitude": 42.872},
+  "dropoff_hub_id": "UUID_ХАБА_ИЗ_GET_HUBS",
+  "arrive_by": "2026-12-04T09:00:00+06:00",
+  "requested_seats": 1
+}
+```
+
+Такой поиск возвращает только поездки к тому же хабу, прибывающие в окне `[arrive_by − MATCHING_ARRIVAL_WINDOW_MINUTES, arrive_by]`; у элементов заполнено `arrival_difference_minutes` (на сколько раньше срока), а `departure_difference_minutes` и `pickup_time_difference_minutes` равны `null`. Запрос пассажира со сроком в ответе имеет `desired_departure_at: null`. Сводка поездки в брони содержит `trip.arrive_by`.
+
+Ошибки: `422` — неизвестный или деактивированный хаб (`Hub not found`), у конца нет ни точки, ни хаба или есть оба, время не той формы (`Trips to a hub need arrive_by, other trips need departure_at`, `Rides to a hub need arrive_by, other rides need desired_departure_at`), прибытие так скоро, что выезжать уже поздно (`Arrival is too soon for this route`), срок прибытия в прошлом (`Arrival time must be in the future`), нет проезда до хаба (`No road route between origin and destination`), приглашение пассажира со сроком в поездку к другому хабу или прибывающую позже срока (`Trip does not arrive at the passenger's hub in time`). Без дорожного маршрутизатора поездку к хабу создать нельзя — `503`.
+
+## Клиент
+
 Интерфейс карты доступен на `http://localhost:5173`. OpenAPI остаётся исполняемым источником точного контракта.
 
-Режимы водитель/пассажир — переключатель интерфейса, не постоянная роль аккаунта. `POST /passenger-requests` принимает `pickup`, `dropoff`, `desired_departure_at` с часовым смещением и `requested_seats` (1–8). `GET /trips/{id}/passengers` возвращает `quality`, `items`, `limit`, `offset`; каждый элемент содержит `request`, расстояния до дорожной линии в метрах, качество проверки и, при `road_checked`, объезд, ETA посадки, исходный и совместный GeoJSON-маршруты. Отмена исключает запрос из поиска. Публикация запроса не создаёт `booking`: бронь появляется, когда пассажир бронирует найденную поездку или водитель приглашает его по запросу.
+Режимы водитель/пассажир — переключатель интерфейса, не постоянная роль аккаунта. `POST /passenger-requests` принимает те же поля, что и поиск: `pickup` или `pickup_hub_id`, `dropoff` или `dropoff_hub_id`, `desired_departure_at` или (к хабу) `arrive_by` с часовым смещением и `requested_seats` (1–8). `GET /trips/{id}/passengers` возвращает `quality`, `items`, `limit`, `offset`; каждый элемент содержит `request`, расстояния до дорожной линии в метрах, качество проверки и, при `road_checked`, объезд, ETA посадки, исходный и совместный GeoJSON-маршруты. Отмена исключает запрос из поиска. Публикация запроса не создаёт `booking`: бронь появляется, когда пассажир бронирует найденную поездку или водитель приглашает его по запросу.
 
 Текущий ответ `GET /trips/{id}/passengers` дополнительно содержит `baseline_route`, `final_route`, GeoJSON-полигоны `corridor_500` и `corridor_1000`, `assigned_count`, `rejected`, `max_extra_distance_m` и `reason` (`router_unavailable`, `walking_router_unavailable`, `no_route` при предварительном результате). В `items` — **назначенные в предложенном групповом плане**, а не все географические кандидаты; у каждого `selected_dropoff`, `walking_minutes`, `corridor_m` и ETA посадки. `detour_distance_m`/`detour_minutes` каждого элемента относятся к **общему итоговому маршруту**, а не к отдельному пассажиру. При `preliminary` подтверждённые `items` пусты. Пагинация ограничивает исходных кандидатов до планирования, глобального оптимума не обещает. Подробности — [matching.md](matching.md).
 

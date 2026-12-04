@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
 from geoalchemy2 import Geography, Geometry
-from sqlalchemy import cast, func, select, update
+from sqlalchemy import and_, case, cast, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -22,6 +22,7 @@ from app.schemas.passenger_request import (
 )
 from app.schemas.trip import Point, TripResponse
 from app.services.group_planning import Candidate, DropoffOption, fixed_candidate, plan_group
+from app.services.hubs import resolve_end
 from app.services.notifications import notify
 from app.services.routing import RoutingProvider, RoutingUnavailable, road_route
 from app.services.trip_plan import confirmed_rides
@@ -48,25 +49,40 @@ def serialize_request(row: tuple) -> PassengerRequestResponse:
         passenger_id=request.passenger_id,
         pickup=Point(longitude=pickup_lon, latitude=pickup_lat),
         dropoff=Point(longitude=dropoff_lon, latitude=dropoff_lat),
+        pickup_hub_id=request.pickup_hub_id,
+        dropoff_hub_id=request.dropoff_hub_id,
         desired_departure_at=request.desired_departure_at,
+        arrive_by=request.arrive_by,
         requested_seats=request.requested_seats,
         status=request.status,
         created_at=request.created_at,
     )
 
 
+def request_moment(request: PassengerRequest | PassengerRequestResponse) -> datetime:
+    """When the ride is due: the pickup time, or the arrival deadline at a hub."""
+    return request.desired_departure_at or request.arrive_by
+
+
 def create_request(
     db: Session, passenger_id: uuid.UUID, data: PassengerRequestCreate
 ) -> PassengerRequestResponse:
-    if data.desired_departure_at <= datetime.now(UTC):
+    if (data.desired_departure_at or data.arrive_by) <= datetime.now(UTC):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "Desired time must be in the future"
         )
+    pickup = resolve_end(db, data.pickup, data.pickup_hub_id)
+    dropoff = resolve_end(db, data.dropoff, data.dropoff_hub_id)
+    if pickup == dropoff:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Pickup and dropoff must differ")
     request = PassengerRequest(
         passenger_id=passenger_id,
-        pickup=point_wkt(data.pickup),
-        dropoff=point_wkt(data.dropoff),
+        pickup=point_wkt(pickup),
+        dropoff=point_wkt(dropoff),
+        pickup_hub_id=data.pickup_hub_id,
+        dropoff_hub_id=data.dropoff_hub_id,
         desired_departure_at=data.desired_departure_at,
+        arrive_by=data.arrive_by,
         requested_seats=data.requested_seats,
         status=PassengerRequestStatus.ACTIVE,
     )
@@ -206,9 +222,37 @@ def _candidate_rows(
     limit: int,
     offset: int,
     window: timedelta,
+    arrival_window: timedelta,
     baseline_seconds: float,
     free_seats: int,
 ):
+    now = datetime.now(UTC)
+    # A pickup time must fit the trip's departure; a hub deadline must not be earlier
+    # than the trip's own and not much later (ADR 0008).
+    by_pickup_time = and_(
+        PassengerRequest.desired_departure_at > now,
+        PassengerRequest.desired_departure_at >= trip.departure_at - window,
+        PassengerRequest.desired_departure_at
+        <= trip.departure_at
+        + timedelta(seconds=baseline_seconds, minutes=trip.max_detour_minutes)
+        + window,
+    )
+    time_fits = by_pickup_time
+    hub_first = []
+    if trip.destination_hub_id is not None:
+        time_fits = or_(
+            by_pickup_time,
+            and_(
+                PassengerRequest.dropoff_hub_id == trip.destination_hub_id,
+                PassengerRequest.arrive_by >= trip.arrive_by,
+                PassengerRequest.arrive_by <= trip.arrive_by + arrival_window,
+            ),
+        )
+        hub_first.append(
+            case((PassengerRequest.dropoff_hub_id == trip.destination_hub_id, 0), else_=1)
+        )
+    if trip.origin_hub_id is not None:
+        hub_first.append(case((PassengerRequest.pickup_hub_id == trip.origin_hub_id, 0), else_=1))
     geography = cast(line, Geography(geometry_type="LINESTRING", srid=4326))
     dropoff_point = cast(PassengerRequest.dropoff, Geometry(geometry_type="POINT", srid=4326))
     # Project in metric UTM zone 43N, then transform back to WGS84 lon/lat.
@@ -229,12 +273,7 @@ def _candidate_rows(
         .where(
             PassengerRequest.status == PassengerRequestStatus.ACTIVE,
             PassengerRequest.passenger_id != driver_id,
-            PassengerRequest.desired_departure_at > datetime.now(UTC),
-            PassengerRequest.desired_departure_at >= trip.departure_at - window,
-            PassengerRequest.desired_departure_at
-            <= trip.departure_at
-            + timedelta(seconds=baseline_seconds, minutes=trip.max_detour_minutes)
-            + window,
+            time_fits,
             PassengerRequest.requested_seats <= free_seats,
             func.ST_DWithin(PassengerRequest.pickup, geography, radius),
             # Already matched to some trip: not available to other drivers.
@@ -253,7 +292,10 @@ def _candidate_rows(
             )
             .exists(),
         )
-        .order_by(func.ST_Distance(PassengerRequest.pickup, geography), PassengerRequest.id)
+        # Riders of the trip's own hub first, so the bounded candidate list is spent on them.
+        .order_by(
+            *hub_first, func.ST_Distance(PassengerRequest.pickup, geography), PassengerRequest.id
+        )
         .limit(limit)
         .offset(offset)
     )
@@ -330,6 +372,7 @@ def find_passengers(
                 min(limit, 12),
                 offset,
                 window,
+                timedelta(minutes=settings.matching_arrival_window_minutes),
                 baseline.duration_s,
                 free_seats,
             )
@@ -419,10 +462,9 @@ def find_passengers(
                 detour_minutes=max(0.0, (plan.route.duration_s - baseline.duration_s) / 60),
                 detour_distance_m=max(0.0, plan.route.distance_m - baseline.distance_m),
                 pickup_eta_at=pickup_eta,
-                pickup_time_difference_minutes=abs(
-                    (pickup_eta - request.desired_departure_at).total_seconds()
-                )
-                / 60,
+                pickup_time_difference_minutes=None
+                if request.desired_departure_at is None
+                else abs((pickup_eta - request.desired_departure_at).total_seconds()) / 60,
                 driver_route=baseline_route,
                 shared_route=final_route,
                 selected_dropoff=ride.dropoff.point,

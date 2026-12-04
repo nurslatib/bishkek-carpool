@@ -24,8 +24,9 @@ def create(
     data: TripCreateRequest,
     db: Annotated[Session, Depends(get_db)],
     user: Annotated[User, Depends(get_current_user)],
+    provider: Annotated[RoutingProvider | None, Depends(get_routing_provider)],
 ) -> TripResponse:
-    return create_trip(db, user.id, data)
+    return create_trip(db, user.id, data, provider)
 
 
 @router.get("/me", response_model=list[TripResponse])

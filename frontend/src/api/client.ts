@@ -85,13 +85,22 @@ const messages: Record<string, string> = {
   'Name must contain at least two characters': 'Имя — не короче 2 символов.',
   'Point name must contain at least two characters': 'Название точки — не короче 2 символов.',
   'Value must contain at least two characters': 'Значение — не короче 2 символов.',
+  'Hub not found': 'Этот вуз больше не участвует в подборе. Обновите страницу и выберите точку заново.',
+  'Each end needs either a point or a hub': 'Для каждой точки укажите место на карте или вуз.',
+  'Point name is required without a hub': 'Укажите название точки, если это не вуз.',
+  'Trips to a hub need arrive_by, other trips need departure_at': 'Для поездки к вузу укажите время прибытия, для остальных — время отправления.',
+  'Rides to a hub need arrive_by, other rides need desired_departure_at': 'Для поездки к вузу укажите, к какому времени приехать, для остальных — время посадки.',
+  'Arrival time must be in the future': 'Время прибытия должно быть в будущем.',
+  'Arrival is too soon for this route': 'К этому времени уже не успеть: с учётом дороги и объезда выезжать нужно было раньше.',
+  'No road route between origin and destination': 'По дорогам между стартом и финишем нет маршрута.',
+  "Trip does not arrive at the passenger's hub in time": 'Поездка не успевает к вузу пассажира к нужному времени.',
 }
 
 const fields: Record<string, string> = {
   name: 'Имя', email: 'Email', password: 'Пароль', make_model: 'Марка и модель', color: 'Цвет',
   passenger_seats: 'Пассажирских мест', origin_name: 'Откуда', destination_name: 'Куда',
   offered_seats: 'Свободных мест', requested_seats: 'Нужно мест', max_detour_minutes: 'Максимальный объезд',
-  departure_at: 'Время отправления', desired_departure_at: 'Желаемое время', longitude: 'Долгота', latitude: 'Широта',
+  departure_at: 'Время отправления', desired_departure_at: 'Желаемое время', arrive_by: 'Время прибытия', longitude: 'Долгота', latitude: 'Широта',
 }
 
 type ValidationIssue = { type?: string; loc?: (string | number)[]; msg?: string; ctx?: Record<string, unknown> }

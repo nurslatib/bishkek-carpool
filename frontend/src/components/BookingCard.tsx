@@ -1,4 +1,4 @@
-import { bookingStatusText, formatTime, minutesText, seatsText } from '../lib/format'
+import { bookingStatusText, formatClock, formatTime, minutesText, seatsText } from '../lib/format'
 import { openTelegramChat } from '../telegram/webApp'
 import type { Booking } from '../types/api'
 import type { Role } from './types'
@@ -31,7 +31,7 @@ export function BookingCard({ booking, viewer, busy, note, onShow, onConfirm, on
       <span className={`chip ${booking.status}${deciding ? ' action' : ''}`}>{bookingStatusText(booking, viewer)}</span>
     </div>
     {viewer === 'passenger' && <>
-      <span>Выезд водителя: {formatTime(trip.departure_at)}</span>
+      <span>Выезд водителя: {formatTime(trip.departure_at)}{trip.arrive_by ? ` · прибытие к ${formatClock(trip.arrive_by)}` : ''}</span>
       <span>Водитель: {trip.driver_name} · {trip.vehicle_make_model}, {trip.vehicle_color.toLowerCase()}</span>
     </>}
     <span>{seatsText(booking.requested_seats)}{booking.route_quality === 'road_checked' && booking.detour_minutes != null

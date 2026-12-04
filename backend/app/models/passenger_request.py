@@ -23,6 +23,16 @@ class PassengerRequest(Base):
         Index("ix_passenger_requests_status_time", "status", "desired_departure_at"),
         Index("ix_passenger_requests_pickup_gist", "pickup", postgresql_using="gist"),
         Index("ix_passenger_requests_dropoff_gist", "dropoff", postgresql_using="gist"),
+        # To a hub the passenger names an arrival deadline, elsewhere a pickup time.
+        CheckConstraint(
+            "(desired_departure_at IS NULL) <> (arrive_by IS NULL)",
+            name="passenger_request_one_time",
+        ),
+        CheckConstraint(
+            "(arrive_by IS NULL) = (dropoff_hub_id IS NULL)",
+            name="passenger_request_arrive_by_iff_hub",
+        ),
+        Index("ix_passenger_requests_dropoff_hub_arrival", "dropoff_hub_id", "arrive_by"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -35,7 +45,14 @@ class PassengerRequest(Base):
     dropoff: Mapped[object] = mapped_column(
         Geography(geometry_type="POINT", srid=4326, spatial_index=False), nullable=False
     )
-    desired_departure_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    desired_departure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pickup_hub_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hubs.id", ondelete="RESTRICT")
+    )
+    dropoff_hub_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hubs.id", ondelete="RESTRICT")
+    )
+    arrive_by: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     requested_seats: Mapped[int] = mapped_column(nullable=False)
     status: Mapped[str] = mapped_column(
         String(16), default=PassengerRequestStatus.ACTIVE, nullable=False

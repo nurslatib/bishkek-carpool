@@ -12,19 +12,41 @@ class Point(BaseModel):
     latitude: float = Field(ge=-90, le=90)
 
 
+def _aware(moment: datetime | None, message: str) -> None:
+    if moment is not None and (moment.tzinfo is None or moment.utcoffset() is None):
+        raise ValueError(message)
+
+
+def _one_end(point: Point | None, hub_id: uuid.UUID | None) -> None:
+    if (point is None) == (hub_id is None):
+        raise ValueError("Each end needs either a point or a hub")
+
+
 class TripCreateRequest(BaseModel):
+    """Each end is a point or a hub (ADR 0008).
+
+    A trip to a hub gives ``arrive_by`` and the departure is derived from it;
+    any other trip gives ``departure_at``.
+    """
+
     vehicle_id: uuid.UUID
-    origin: Point
-    destination: Point
-    origin_name: str = Field(min_length=2, max_length=120)
-    destination_name: str = Field(min_length=2, max_length=120)
-    departure_at: datetime
+    origin: Point | None = None
+    origin_hub_id: uuid.UUID | None = None
+    destination: Point | None = None
+    destination_hub_id: uuid.UUID | None = None
+    # Required for a point; a hub end is named after the hub.
+    origin_name: str | None = Field(default=None, max_length=120)
+    destination_name: str | None = Field(default=None, max_length=120)
+    departure_at: datetime | None = None
+    arrive_by: datetime | None = None
     offered_seats: int = Field(ge=1, le=8)
     max_detour_minutes: int = Field(default=15, ge=0, le=120)
 
     @field_validator("origin_name", "destination_name")
     @classmethod
-    def clean_name(cls, value: str) -> str:
+    def clean_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         cleaned = value.strip()
         if len(cleaned) < 2:
             raise ValueError("Point name must contain at least two characters")
@@ -32,10 +54,21 @@ class TripCreateRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_route_and_time(self) -> "TripCreateRequest":
-        if self.origin == self.destination:
+        _one_end(self.origin, self.origin_hub_id)
+        _one_end(self.destination, self.destination_hub_id)
+        if (self.origin is not None and self.origin_name is None) or (
+            self.destination is not None and self.destination_name is None
+        ):
+            raise ValueError("Point name is required without a hub")
+        if (self.origin is not None and self.origin == self.destination) or (
+            self.origin_hub_id is not None and self.origin_hub_id == self.destination_hub_id
+        ):
             raise ValueError("Origin and destination must differ")
-        if self.departure_at.tzinfo is None or self.departure_at.utcoffset() is None:
-            raise ValueError("Departure time must include a timezone offset")
+        to_hub = self.destination_hub_id is not None
+        if (self.arrive_by is not None) != to_hub or (self.departure_at is not None) == to_hub:
+            raise ValueError("Trips to a hub need arrive_by, other trips need departure_at")
+        _aware(self.departure_at, "Departure time must include a timezone offset")
+        _aware(self.arrive_by, "Arrival time must include a timezone offset")
         return self
 
 
@@ -48,28 +81,51 @@ class TripResponse(BaseModel):
     origin_name: str
     destination_name: str
     departure_at: datetime
+    origin_hub_id: uuid.UUID | None = None
+    destination_hub_id: uuid.UUID | None = None
+    # Set exactly for trips to a hub: the driver is there by then at the latest.
+    arrive_by: datetime | None = None
     offered_seats: int
     max_detour_minutes: int
     status: TripStatus
     created_at: datetime
 
 
-class TripSearchRequest(BaseModel):
-    pickup: Point
-    dropoff: Point
-    desired_departure_at: datetime
+class RideQuery(BaseModel):
+    """A passenger's ride: a search or a published request (ADR 0008).
+
+    Each end is a point or a hub. A ride to a hub names the arrival deadline
+    ``arrive_by``; any other ride names the desired pickup time.
+    """
+
+    pickup: Point | None = None
+    pickup_hub_id: uuid.UUID | None = None
+    dropoff: Point | None = None
+    dropoff_hub_id: uuid.UUID | None = None
+    desired_departure_at: datetime | None = None
+    arrive_by: datetime | None = None
     requested_seats: int = Field(default=1, ge=1, le=8)
 
     @model_validator(mode="after")
-    def validate_route_and_time(self) -> "TripSearchRequest":
-        if self.pickup == self.dropoff:
-            raise ValueError("Pickup and dropoff must differ")
-        if (
-            self.desired_departure_at.tzinfo is None
-            or self.desired_departure_at.utcoffset() is None
+    def validate_route_and_time(self) -> "RideQuery":
+        _one_end(self.pickup, self.pickup_hub_id)
+        _one_end(self.dropoff, self.dropoff_hub_id)
+        if (self.pickup is not None and self.pickup == self.dropoff) or (
+            self.pickup_hub_id is not None and self.pickup_hub_id == self.dropoff_hub_id
         ):
-            raise ValueError("Desired departure time must include a timezone offset")
+            raise ValueError("Pickup and dropoff must differ")
+        to_hub = self.dropoff_hub_id is not None
+        if (self.arrive_by is not None) != to_hub or (
+            self.desired_departure_at is not None
+        ) == to_hub:
+            raise ValueError("Rides to a hub need arrive_by, other rides need desired_departure_at")
+        _aware(self.desired_departure_at, "Desired departure time must include a timezone offset")
+        _aware(self.arrive_by, "Arrival time must include a timezone offset")
         return self
+
+
+class TripSearchRequest(RideQuery):
+    pass
 
 
 class RouteGeometry(BaseModel):
@@ -87,7 +143,10 @@ class TripSearchMatch(BaseModel):
     trip: TripResponse
     pickup_distance_m: float
     dropoff_distance_m: float
-    departure_difference_minutes: float
+    # Rides with a pickup time: |driver's departure - desired pickup time|.
+    departure_difference_minutes: float | None = None
+    # Rides to a hub: how much earlier than the passenger's deadline the trip arrives.
+    arrival_difference_minutes: float | None = None
     quality: Literal["preliminary", "road_checked"] = "preliminary"
     routing_checked: bool = False
     detour_minutes: float | None = None

@@ -24,7 +24,7 @@ from app.schemas.trip import Point
 from app.services.group_planning import BookedRide
 from app.services.matching import preliminary_route_conditions
 from app.services.notifications import notify
-from app.services.passenger_requests import request_projection, serialize_request
+from app.services.passenger_requests import request_moment, request_projection, serialize_request
 from app.services.routing import RoutingProvider, RoutingUnavailable, assess_route, road_route
 from app.services.trip_plan import (
     booking_ride,
@@ -53,6 +53,7 @@ def booking_projection():
             Trip.origin_name,
             Trip.destination_name,
             Trip.departure_at,
+            Trip.arrive_by,
             Trip.status,
             driver.name,
             Vehicle.make_model,
@@ -78,6 +79,7 @@ def serialize_booking(row: tuple) -> BookingResponse:
         origin_name,
         destination_name,
         departure_at,
+        arrive_by,
         trip_status,
         driver_name,
         make_model,
@@ -108,6 +110,7 @@ def serialize_booking(row: tuple) -> BookingResponse:
             origin_name=origin_name,
             destination_name=destination_name,
             departure_at=departure_at,
+            arrive_by=arrive_by,
             status=trip_status,
             driver_name=driver_name,
             vehicle_make_model=make_model,
@@ -342,11 +345,19 @@ def create_invitation(
     request = serialize_request(row)
     if request.passenger_id == driver_id:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Cannot invite yourself")
-    if (
-        request.status != PassengerRequestStatus.ACTIVE
-        or request.desired_departure_at <= datetime.now(UTC)
+    if request.status != PassengerRequestStatus.ACTIVE or request_moment(request) <= datetime.now(
+        UTC
     ):
         raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is not active")
+    # A rider to a hub only fits a trip to the same hub that arrives by their deadline;
+    # the trip's detour limit then keeps its own deadline (ADR 0008).
+    if request.arrive_by is not None and (
+        trip.destination_hub_id != request.dropoff_hub_id or trip.arrive_by > request.arrive_by
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Trip does not arrive at the passenger's hub in time",
+        )
     if request.requested_seats > trip.offered_seats:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Too many requested seats")
     if _request_matched(db, request.id):
@@ -384,10 +395,9 @@ def create_invitation(
     locked_request = db.scalar(
         select(PassengerRequest).where(PassengerRequest.id == request.id).with_for_update(read=True)
     )
-    if (
-        locked_request.status != PassengerRequestStatus.ACTIVE
-        or locked_request.desired_departure_at <= datetime.now(UTC)
-    ):
+    if locked_request.status != PassengerRequestStatus.ACTIVE or request_moment(
+        locked_request
+    ) <= datetime.now(UTC):
         raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is not active")
     if _request_matched(db, request.id):
         raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is already matched")

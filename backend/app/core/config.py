@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     matching_max_direction_deviation_degrees: int = Field(default=60, ge=0, le=180)
     matching_max_extra_distance_m: int = Field(default=2000, ge=0, le=20000)
     matching_walking_limit_seconds: int = Field(default=600, ge=0, le=3600)
+    # A ride to a hub may arrive at most this much before the passenger's deadline.
+    matching_arrival_window_minutes: int = Field(default=30, ge=0, le=180)
     routing_base_url: str = ""
     walking_routing_base_url: str = ""
     routing_timeout_seconds: float = Field(default=1.5, gt=0, le=10)

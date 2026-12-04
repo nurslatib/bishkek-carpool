@@ -3,8 +3,8 @@ import { divIcon, latLngBounds, type DivIcon } from 'leaflet'
 import { MapContainer, Marker, Polygon, Polyline, TileLayer, useMap, useMapEvents } from 'react-leaflet'
 import type { Corridor, Point, Route } from '../types/api'
 
-export type PinKind = 'origin' | 'destination' | 'pickup' | 'dropoff'
-export type MapPin = { id: string; kind: PinKind; point: Point; label: string; title: string }
+export type PinKind = 'origin' | 'destination' | 'pickup' | 'dropoff' | 'hub'
+export type MapPin = { id: string; kind: PinKind; point: Point; label: string; title: string; onClick?: () => void }
 /** What a panel wants on the map besides the points being edited. */
 export type MapScene = {
   pins: MapPin[]
@@ -23,7 +23,9 @@ function pinIcon(kind: PinKind, label: string): DivIcon {
   let icon = icons.get(key)
   if (!icon) {
     const text = label.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)
-    icon = divIcon({ className: `map-pin ${kind}`, html: `<span>${text}</span>`, iconSize: [34, 34], iconAnchor: [17, 17] })
+    // Hubs are wide labels; every other pin is a round letter.
+    const size: [number, number] = kind === 'hub' ? [64, 22] : [34, 34]
+    icon = divIcon({ className: `map-pin ${kind}`, html: `<span>${text}</span>`, iconSize: size, iconAnchor: [size[0] / 2, size[1] / 2] })
     icons.set(key, icon)
   }
   return icon
@@ -74,7 +76,7 @@ export function MapView({ scene, editable, onPick, pickHint }: Props) {
       {scene.corridors?.narrow && <Polygon positions={corridorPositions(scene.corridors.narrow)} pathOptions={{ color: '#305f82', weight: 1, fillOpacity: 0.1 }} />}
       {scene.base && <Polyline positions={routePositions(scene.base)} pathOptions={{ color: '#305f82', weight: 6, opacity: 0.78, dashArray: '9 10' }} />}
       {scene.shared && <Polyline positions={routePositions(scene.shared)} pathOptions={{ color: '#e56b3a', weight: 6, opacity: 0.92 }} />}
-      {[...scene.pins, ...editable].map((pin) => <Marker key={pin.id} position={latLng(pin.point)} icon={pinIcon(pin.kind, pin.label)} title={pin.title} />)}
+      {[...scene.pins, ...editable].map((pin) => <Marker key={pin.id} position={latLng(pin.point)} icon={pinIcon(pin.kind, pin.label)} title={pin.title} eventHandlers={pin.onClick ? { click: pin.onClick } : undefined} />)}
       <FitScene scene={scene} />
     </MapContainer>
     {(scene.base || scene.shared || scene.corridors) && <div className="map-legend">

@@ -6,25 +6,30 @@ import { Tabs } from '../components/Tabs'
 import type { PanelProps, PointKey } from '../components/types'
 import { usePolling } from '../hooks/usePolling'
 import {
-  bishkekInputValue, bookingStatusText, formatClock, formatTime, minutesText, seatsText, toIsoInstant,
+  bishkekInputValue, bookingStatusText, formatClock, formatTime, minutesText, rideTimeText, seatsText, toIsoInstant,
 } from '../lib/format'
+import { hubName } from '../lib/hubs'
 import { bookingPins, passengerPins, tripPins } from '../lib/pins'
 import { keepIfEqual } from '../lib/state'
-import type { Booking, PassengerRequest, Point, TripMatch, TripSearchResponse } from '../types/api'
+import type { Booking, PassengerRequest, Point, SearchInput, TripMatch, TripSearchResponse } from '../types/api'
 
 const keys: PointKey[] = ['pickup', 'dropoff']
 const recentMs = 3 * 60 * 60_000
 const samePlace = (a: Point, b: Point) => Math.abs(a.longitude - b.longitude) + Math.abs(a.latitude - b.latitude) < 0.0002
 
-export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, selected, setSelected, showScene, setNotice }: PanelProps) {
+export function PassengerPanel({
+  api, run, busy, tab, setTab, points, setPoint, hubs, hubIds, setHub, selected, setSelected, showScene, setNotice,
+}: PanelProps) {
   const [time, setTime] = useState(() => bishkekInputValue())
   const [seats, setSeats] = useState(1)
   const [results, setResults] = useState<{ signature: string; response: TripSearchResponse } | null>(null)
   const [bookings, setBookings] = useState<Booking[]>([])
   const [requests, setRequests] = useState<PassengerRequest[]>([])
 
+  // A ride to a hub is planned by when to arrive there, any other by when to be picked up (ADR 0008).
+  const toHub = hubIds.dropoff !== null
   // Results belong to the points and seats they were searched for.
-  const signature = JSON.stringify([points.pickup, points.dropoff, seats])
+  const signature = JSON.stringify([points.pickup, points.dropoff, hubIds.pickup, hubIds.dropoff, seats])
   const found = results?.signature === signature ? results.response : null
 
   const load = useCallback(async () => {
@@ -52,10 +57,18 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
     .filter((booking) => booking.status === 'pending' || booking.status === 'confirmed')
     .map((booking) => [booking.trip_id, booking]))
 
+  const ride = (): SearchInput => ({
+    ...(hubIds.pickup ? { pickup_hub_id: hubIds.pickup } : { pickup: points.pickup }),
+    ...(hubIds.dropoff
+      ? { dropoff_hub_id: hubIds.dropoff, arrive_by: toIsoInstant(time) }
+      : { dropoff: points.dropoff, desired_departure_at: toIsoInstant(time) }),
+    requested_seats: seats,
+  })
+
   async function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     await run(async () => {
-      const response = await api.searchTrips({ pickup: points.pickup, dropoff: points.dropoff, desired_departure_at: toIsoInstant(time), requested_seats: seats })
+      const response = await api.searchTrips(ride())
       setResults({ signature, response })
       showScene(emptyScene)
       if (!response.items.length) setNotice('Подходящих поездок пока нет. Опубликуйте запрос — водители по пути смогут пригласить вас.')
@@ -73,7 +86,7 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
 
   async function publishRequest() {
     await run(async () => {
-      await api.createRequest({ pickup: points.pickup, dropoff: points.dropoff, desired_departure_at: toIsoInstant(time), requested_seats: seats })
+      await api.createRequest(ride())
       await load()
       setNotice('Запрос опубликован. Водители по пути увидят его и смогут пригласить вас — приглашения появятся в «Мои поездки».')
     })
@@ -95,7 +108,7 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
   const accept = (booking: Booking) => run(async () => {
     await api.confirm(booking.id)
     await load()
-    setNotice(`Вы едете с водителем ${booking.trip.driver_name}: ${booking.trip.vehicle_make_model}, ${booking.trip.vehicle_color.toLowerCase()}. Выезд ${formatTime(booking.trip.departure_at)}.`)
+    setNotice(`Вы едете с водителем ${booking.trip.driver_name}: ${booking.trip.vehicle_make_model}, ${booking.trip.vehicle_color.toLowerCase()}. Выезд ${formatTime(booking.trip.departure_at)}${booking.trip.arrive_by ? `, прибытие к ${formatClock(booking.trip.arrive_by)}` : ''}.`)
   })
   const decline = (booking: Booking) => run(async () => {
     await api.reject(booking.id)
@@ -115,6 +128,13 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
     await run(async () => { await api.cancelRequest(request.id); await load(); setNotice('Запрос отменён.') })
   }
 
+  const requestText = (request: PassengerRequest) => {
+    const to = hubName(hubs, request.dropoff_hub_id)
+    const from = hubName(hubs, request.pickup_hub_id)
+    const hub = to ? `к ${to}` : from ? `от ${from}` : ''
+    return [hub, rideTimeText(request)].filter(Boolean).join(' · ')
+  }
+
   const invitationNote = (booking: Booking) => walkGoal(booking)
     ? 'Водитель высадит вас у своего маршрута — дальше пешком до вашей точки Б (★ на карте).'
     : 'Посадка и высадка — точки вашего запроса.'
@@ -124,8 +144,8 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
     {tab === 'plan' ? <>
       <form className="card" onSubmit={search}>
         <div className="card-heading">Куда едем?</div>
-        <PointFields keys={keys} points={points} selected={selected} onSelect={setSelected} onChange={setPoint} />
-        <label className="form-field">Когда удобно сесть · время Бишкека<input required type="datetime-local" value={time} onChange={(event) => setTime(event.target.value)} /></label>
+        <PointFields keys={keys} points={points} selected={selected} onSelect={setSelected} onChange={setPoint} hubs={hubs} hubIds={hubIds} onHub={setHub} />
+        <label className="form-field">{toHub ? 'К какому времени приехать' : 'Когда удобно сесть'} · время Бишкека<input required type="datetime-local" value={time} onChange={(event) => setTime(event.target.value)} /></label>
         <label className="form-field">Сколько мест нужно<input required type="number" min={1} max={8} value={seats} onChange={(event) => setSeats(Number(event.target.value))} /></label>
         <button className="primary" disabled={busy}>{busy ? 'Подождите…' : 'Найти водителей'}</button>
       </form>
@@ -141,6 +161,7 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
               {booking && <span className={`chip ${booking.status}`}>{bookingStatusText(booking, 'passenger')}</span>}
             </div>
             <span>Выезд водителя: {formatTime(match.trip.departure_at)}</span>
+            {match.trip.arrive_by && <span>Будет у {match.trip.destination_name} к {formatClock(match.trip.arrive_by)}{match.arrival_difference_minutes ? ` — на ${minutesText(match.arrival_difference_minutes)} раньше вашего срока` : ''}</span>}
             {match.quality === 'road_checked' && match.pickup_eta_at
               ? <span>Заберёт вас ≈ в {formatClock(match.pickup_eta_at)} · объезд водителя +{minutesText(match.detour_minutes ?? 0)}</span>
               : <span>Предварительно: посадка в {Math.round(match.pickup_distance_m)} м от линии маршрута, дорога не проверена</span>}
@@ -174,7 +195,7 @@ export function PassengerPanel({ api, run, busy, tab, setTab, points, setPoint, 
       {activeRequests.length > 0 && <section className="card">
         <div className="card-heading">Мои запросы для водителей</div>
         {activeRequests.map((request) => <div className="item" key={request.id}>
-          <span>Посадка {formatTime(request.desired_departure_at)} · {seatsText(request.requested_seats)}</span>
+          <span>{requestText(request)} · {seatsText(request.requested_seats)}</span>
           <div className="item-actions">
             <button type="button" className="secondary" onClick={() => showScene({ ...emptyScene, pins: passengerPins(request.id, request.pickup, request.dropoff, '', 'мой запрос') })}>На карте</button>
             <button type="button" className="secondary danger" disabled={busy} onClick={() => cancelRequest(request)}>Отменить запрос</button>

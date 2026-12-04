@@ -2,34 +2,29 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from app.models.passenger_request import PassengerRequestStatus
 from app.schemas.booking import BookingRef
-from app.schemas.trip import Point, RoadRoute
+from app.schemas.trip import Point, RideQuery, RoadRoute
 
 
-class PassengerRequestCreate(BaseModel):
-    pickup: Point
-    dropoff: Point
-    desired_departure_at: datetime
-    requested_seats: int = Field(default=1, ge=1, le=8)
-
-    @model_validator(mode="after")
-    def validate_route_and_time(self) -> "PassengerRequestCreate":
-        if self.pickup == self.dropoff:
-            raise ValueError("Pickup and dropoff must differ")
-        if (
-            self.desired_departure_at.tzinfo is None
-            or self.desired_departure_at.utcoffset() is None
-        ):
-            raise ValueError("Desired departure time must include a timezone offset")
-        return self
+class PassengerRequestCreate(RideQuery):
+    pass
 
 
-class PassengerRequestResponse(PassengerRequestCreate):
+class PassengerRequestResponse(BaseModel):
     id: uuid.UUID
     passenger_id: uuid.UUID
+    # Resolved points; a hub end also carries its id.
+    pickup: Point
+    dropoff: Point
+    pickup_hub_id: uuid.UUID | None = None
+    dropoff_hub_id: uuid.UUID | None = None
+    # Exactly one is set: a pickup time, or the deadline at the dropoff hub.
+    desired_departure_at: datetime | None = None
+    arrive_by: datetime | None = None
+    requested_seats: int
     status: PassengerRequestStatus
     created_at: datetime
 

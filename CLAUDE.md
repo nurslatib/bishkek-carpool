@@ -56,6 +56,7 @@ Frontend (из `frontend/`): `npm run build` — единственная про
 **Подбор — два встречных направления.**
 - Пассажир ищет поездки: `services/matching.py::search_trips` — PostGIS-фильтр (окно времени, радиусы, направление), затем дорожная проверка не более `ROUTING_MAX_CHECKS_PER_SEARCH` кандидатов через `routing.assess_route`.
 - Водитель ищет пассажиров: `services/passenger_requests.py::find_passengers` — кандидаты вдоль геометрии дороги водителя (коридоры 500/1000 м), варианты пешей высадки по foot-OSRM, затем `group_planning.plan_group` — жадная ограниченная вставка, где уже подтверждённые пассажиры `fixed`.
+- Хабы (ADR 0008): конец поездки или запроса — точка или `*_hub_id`; сервис подставляет точку хаба, поэтому геопоиск не знает о хабах. Знает о них только время: к хабу — `arrive_by`, и у поездки `departure_at` выводится из него в `services/trips.py::_departure_for` (дорога + `max_detour_minutes`), поэтому лимит объезда гарантирует прибытие к сроку. Каталог — `app/data/hubs.json`, синхронизация `python -m app.sync_hubs` (в Compose — при старте), спрос — `services/hubs.py::list_hubs`.
 - `services/trip_plan.py` — общий подсчёт мест и маршрута через подтверждённых пассажиров; им пользуются бронирование, групповой подбор и поиск, чтобы считать одинаково.
 - Маршрутизатор — `RoutingProvider` (`services/routing.py`): пустой `ROUTING_BASE_URL` → провайдера нет → результат `preliminary`. Прямая линия никогда не выдаётся за дорогу. В тестах — fake-провайдеры (`LinearCarProvider`, `NoFootProvider` из `tests/test_stage5_integration.py`).
 
@@ -69,4 +70,4 @@ Frontend (из `frontend/`): `npm run build` — единственная про
 
 ## Где что описано
 
-`docs/api.md` — контракт и коды ошибок; `docs/matching.md` — параметры подбора `MATCHING_*`/`ROUTING_*`; `docs/data-model.md` — таблицы и инварианты; `docs/security.md` — приватность и секреты; `docs/testing.md` — тесты и ручные сценарии; `docs/development.md` — локальный запуск Telegram Mini App; `docs/decisions/` — ADR 0001–0007; `docs/roadmap.md` — статус этапов; `CHANGELOG.md` — что изменилось по задачам.
+`docs/api.md` — контракт и коды ошибок; `docs/matching.md` — параметры подбора `MATCHING_*`/`ROUTING_*`; `docs/data-model.md` — таблицы и инварианты; `docs/security.md` — приватность и секреты; `docs/testing.md` — тесты и ручные сценарии; `docs/development.md` — локальный запуск Telegram Mini App; `docs/decisions/` — ADR 0001–0008; `docs/roadmap.md` — статус этапов; `CHANGELOG.md` — что изменилось по задачам.

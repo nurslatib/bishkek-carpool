@@ -1,6 +1,6 @@
 import { request } from './client'
 import type {
-  Booking, BookingInput, InvitationInput, PassengerMatchResponse, PassengerRequest, Point, SearchInput,
+  Booking, BookingInput, Hub, InvitationInput, PassengerMatchResponse, PassengerRequest, Point, SearchInput,
   SimpleRouteResponse, TokenResponse, Trip, TripInput, TripSearchResponse, User, Vehicle, VehicleInput,
 } from '../types/api'
 
@@ -18,6 +18,7 @@ export function carpoolApi(token: string) {
     me: () => get<User>('/auth/me'),
     vehicles: () => get<Vehicle[]>('/vehicles?limit=50'),
     addVehicle: (data: VehicleInput) => post<Vehicle>('/vehicles', data),
+    hubs: () => get<Hub[]>('/hubs'),
     route: (origin: Point, destination: Point) => post<SimpleRouteResponse>('/routing/route', { origin, destination }),
 
     myTrips: () => get<Trip[]>('/trips/me?limit=50'),

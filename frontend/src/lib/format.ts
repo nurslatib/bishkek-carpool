@@ -11,6 +11,12 @@ export function bishkekInputValue(minutesAhead = 90): string {
   }).format(new Date(Date.now() + minutesAhead * 60_000)).replace(' ', 'T')
 }
 
+/** The ride's time as the person thinks of it: pickup time, or "к 8:50" for a deadline at a hub. */
+export function rideTimeText(ride: { desired_departure_at: string | null; arrive_by: string | null }): string {
+  if (ride.arrive_by) return `успеть к ${formatTime(ride.arrive_by)}`
+  return ride.desired_departure_at ? `посадка ${formatTime(ride.desired_departure_at)}` : ''
+}
+
 /** `datetime-local` value (Bishkek wall clock) → ISO instant for the API. */
 export function toIsoInstant(value: string): string {
   const date = new Date(`${value}:00${offset}`)

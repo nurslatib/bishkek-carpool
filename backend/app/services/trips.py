@@ -1,5 +1,5 @@
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
 from geoalchemy2 import Geometry, WKTElement
@@ -11,7 +11,9 @@ from app.models.notification import NotificationKind
 from app.models.trip import Trip, TripStatus
 from app.models.vehicle import Vehicle
 from app.schemas.trip import Point, TripCreateRequest, TripResponse
+from app.services.hubs import resolve_hub
 from app.services.notifications import notify
+from app.services.routing import RoutingProvider, RoutingUnavailable
 
 
 def point_wkt(point: Point) -> WKTElement:
@@ -40,6 +42,9 @@ def serialize_trip(row: tuple) -> TripResponse:
         origin_name=trip.origin_name,
         destination_name=trip.destination_name,
         departure_at=trip.departure_at,
+        origin_hub_id=trip.origin_hub_id,
+        destination_hub_id=trip.destination_hub_id,
+        arrive_by=trip.arrive_by,
         offered_seats=trip.offered_seats,
         max_detour_minutes=trip.max_detour_minutes,
         status=trip.status,
@@ -47,11 +52,68 @@ def serialize_trip(row: tuple) -> TripResponse:
     )
 
 
-def create_trip(db: Session, driver_id: uuid.UUID, data: TripCreateRequest) -> TripResponse:
-    if data.departure_at <= datetime.now(UTC):
+def _departure_for(
+    provider: RoutingProvider | None,
+    origin: Point,
+    destination: Point,
+    arrive_by: datetime,
+    max_detour_minutes: int,
+) -> datetime:
+    """Latest departure that still reaches the hub by ``arrive_by`` with a full detour.
+
+    Every later check keeps the combined route within ``max_detour_minutes`` of the
+    direct one, so any accepted group of passengers arrives in time (ADR 0008).
+    """
+    if provider is None:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Road router is unavailable; try again later"
+        )
+    try:
+        route = provider.route((origin, destination))
+    except RoutingUnavailable as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Road router is unavailable; try again later"
+        ) from exc
+    if route is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "No road route between origin and destination"
+        )
+    latest = arrive_by - timedelta(seconds=route.duration_s, minutes=max_detour_minutes)
+    return latest.replace(second=0, microsecond=0)
+
+
+def create_trip(
+    db: Session,
+    driver_id: uuid.UUID,
+    data: TripCreateRequest,
+    provider: RoutingProvider | None = None,
+) -> TripResponse:
+    now = datetime.now(UTC)
+    if data.departure_at is not None and data.departure_at <= now:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "Departure must be in the future"
         )
+    if data.arrive_by is not None and data.arrive_by <= now:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "Arrival is too soon for this route"
+        )
+    origin_hub = resolve_hub(db, data.origin_hub_id) if data.origin_hub_id else None
+    destination_hub = resolve_hub(db, data.destination_hub_id) if data.destination_hub_id else None
+    origin = origin_hub.point if origin_hub else data.origin
+    destination = destination_hub.point if destination_hub else data.destination
+    if origin == destination:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "Origin and destination must differ"
+        )
+    departure_at = data.departure_at
+    if data.arrive_by is not None:
+        departure_at = _departure_for(
+            provider, origin, destination, data.arrive_by, data.max_detour_minutes
+        )
+        if departure_at <= now:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT, "Arrival is too soon for this route"
+            )
     vehicle = db.scalar(
         select(Vehicle)
         .where(Vehicle.id == data.vehicle_id, Vehicle.owner_id == driver_id)
@@ -64,11 +126,14 @@ def create_trip(db: Session, driver_id: uuid.UUID, data: TripCreateRequest) -> T
     trip = Trip(
         driver_id=driver_id,
         vehicle_id=vehicle.id,
-        origin=point_wkt(data.origin),
-        destination=point_wkt(data.destination),
-        origin_name=data.origin_name,
-        destination_name=data.destination_name,
-        departure_at=data.departure_at,
+        origin=point_wkt(origin),
+        destination=point_wkt(destination),
+        origin_name=origin_hub.short_name if origin_hub else data.origin_name,
+        destination_name=destination_hub.short_name if destination_hub else data.destination_name,
+        departure_at=departure_at,
+        origin_hub_id=data.origin_hub_id,
+        destination_hub_id=data.destination_hub_id,
+        arrive_by=data.arrive_by,
         offered_seats=data.offered_seats,
         max_detour_minutes=data.max_detour_minutes,
         status=TripStatus.ACTIVE,
