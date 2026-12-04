@@ -6,22 +6,27 @@ import { Tabs } from '../components/Tabs'
 import type { PanelProps, PointKey } from '../components/types'
 import { usePolling } from '../hooks/usePolling'
 import {
-  bishkekInputValue, bookingStatusText, formatClock, formatTime, minutesText, rideTimeText, seatsText, toIsoInstant,
+  bishkekInputValue, bookingStatusText, formatClock, formatTime, leaveAt, minutesText, rideTimeText, seatsText, toIsoInstant, walks,
 } from '../lib/format'
 import { hubName } from '../lib/hubs'
 import { bookingPins, passengerPins, tripPins } from '../lib/pins'
 import { keepIfEqual } from '../lib/state'
-import type { Booking, PassengerRequest, Point, SearchInput, TripMatch, TripSearchResponse } from '../types/api'
+import type { Booking, PassengerRequest, Point, SearchInput, TripMatch, TripSearchResponse, WalkMinutes } from '../types/api'
 
 const keys: PointKey[] = ['pickup', 'dropoff']
 const recentMs = 3 * 60 * 60_000
 const samePlace = (a: Point, b: Point) => Math.abs(a.longitude - b.longitude) + Math.abs(a.latitude - b.latitude) < 0.0002
+const walkChoices: { value: WalkMinutes; label: string }[] = [
+  { value: 5, label: 'до 5 минут' }, { value: 3, label: 'до 3 минут' }, { value: 0, label: 'не готов идти' },
+]
+const walkLimitText = (minutes: WalkMinutes) => minutes ? `пешком до ${minutes} мин` : 'без пешего подхода'
 
 export function PassengerPanel({
   api, run, busy, tab, setTab, points, setPoint, hubs, hubIds, setHub, selected, setSelected, showScene, setNotice,
 }: PanelProps) {
   const [time, setTime] = useState(() => bishkekInputValue())
   const [seats, setSeats] = useState(1)
+  const [walk, setWalk] = useState<WalkMinutes>(5)
   const [results, setResults] = useState<{ signature: string; response: TripSearchResponse } | null>(null)
   const [bookings, setBookings] = useState<Booking[]>([])
   const [requests, setRequests] = useState<PassengerRequest[]>([])
@@ -29,7 +34,7 @@ export function PassengerPanel({
   // A ride to a hub is planned by when to arrive there, any other by when to be picked up (ADR 0008).
   const toHub = hubIds.dropoff !== null
   // Results belong to the points and seats they were searched for.
-  const signature = JSON.stringify([points.pickup, points.dropoff, hubIds.pickup, hubIds.dropoff, seats])
+  const signature = JSON.stringify([points.pickup, points.dropoff, hubIds.pickup, hubIds.dropoff, seats, walk])
   const found = results?.signature === signature ? results.response : null
 
   const load = useCallback(async () => {
@@ -43,10 +48,14 @@ export function PassengerPanel({
 
   const now = Date.now()
   const activeRequests = requests.filter((request) => request.status === 'active')
-  // An invitation answers one of the passenger's requests; it may drop them off away from its point B.
-  const walkGoal = (booking: Booking) => {
+  // An invitation answers one of the passenger's requests; it may pick them up and drop them off
+  // on the driver's route, away from the request's points A and B (ADR 0009).
+  const walkEnds = (booking: Booking) => {
     const request = requests.find((item) => item.id === booking.passenger_request_id)
-    return request && !samePlace(booking.dropoff, request.dropoff) ? request : null
+    return {
+      from: request && !samePlace(booking.pickup, request.pickup) ? request : null,
+      to: request && !samePlace(booking.dropoff, request.dropoff) ? request : null,
+    }
   }
   const invitations = bookings.filter((booking) => booking.status === 'pending' && booking.initiated_by === 'driver')
   const upcoming = bookings.filter((booking) =>
@@ -63,6 +72,7 @@ export function PassengerPanel({
       ? { dropoff_hub_id: hubIds.dropoff, arrive_by: toIsoInstant(time) }
       : { dropoff: points.dropoff, desired_departure_at: toIsoInstant(time) }),
     requested_seats: seats,
+    max_walk_minutes: walk,
   })
 
   async function search(event: FormEvent<HTMLFormElement>) {
@@ -78,7 +88,8 @@ export function PassengerPanel({
 
   async function book(match: TripMatch) {
     await run(async () => {
-      await api.book({ trip_id: match.trip.id, pickup: points.pickup, dropoff: points.dropoff, requested_seats: seats })
+      // The pickup the search chose: point A or a stop on the driver's route.
+      await api.book({ trip_id: match.trip.id, pickup: match.selected_pickup ?? points.pickup, dropoff: points.dropoff, requested_seats: seats })
       await load()
       setNotice('Запрос отправлен водителю. Ответ появится во вкладке «Мои поездки».')
     })
@@ -93,16 +104,22 @@ export function PassengerPanel({
   }
 
   function showMatch(match: TripMatch) {
-    showScene({ pins: tripPins(match.trip), base: match.driver_route, shared: match.shared_route, corridors: null })
+    const stop = match.selected_pickup && walks(match.pickup_walking_minutes)
+      ? [{ id: `stop-${match.trip.id}`, kind: 'stop' as const, point: match.selected_pickup, label: 'П', title: `Посадка на маршруте водителя — ${minutesText(match.pickup_walking_minutes)} пешком от точки А` }]
+      : []
+    showScene({ pins: [...tripPins(match.trip), ...stop], base: match.driver_route, shared: match.shared_route, corridors: null })
     setNotice(match.quality === 'road_checked' ? '' : 'Совпадение предварительное: дорожный маршрут не показан.')
   }
 
   const showBooking = (booking: Booking) => {
-    const goal = walkGoal(booking)
-    const walkTo = goal
-      ? [{ id: `goal-${goal.id}`, kind: 'destination' as const, point: goal.dropoff, label: '★', title: 'Ваша точка Б — дальше пешком' }]
+    const { from, to } = walkEnds(booking)
+    const walkFrom = from
+      ? [{ id: `start-${from.id}`, kind: 'origin' as const, point: from.pickup, label: '☆', title: 'Ваша точка А — отсюда пешком до посадки' }]
       : []
-    showScene({ ...emptyScene, pins: [...bookingPins(booking), ...walkTo] })
+    const walkTo = to
+      ? [{ id: `goal-${to.id}`, kind: 'destination' as const, point: to.dropoff, label: '★', title: 'Ваша точка Б — дальше пешком' }]
+      : []
+    showScene({ ...emptyScene, pins: [...bookingPins(booking), ...walkFrom, ...walkTo] })
   }
 
   const accept = (booking: Booking) => run(async () => {
@@ -132,12 +149,16 @@ export function PassengerPanel({
     const to = hubName(hubs, request.dropoff_hub_id)
     const from = hubName(hubs, request.pickup_hub_id)
     const hub = to ? `к ${to}` : from ? `от ${from}` : ''
-    return [hub, rideTimeText(request)].filter(Boolean).join(' · ')
+    return [hub, rideTimeText(request), walkLimitText(request.max_walk_minutes)].filter(Boolean).join(' · ')
   }
 
-  const invitationNote = (booking: Booking) => walkGoal(booking)
-    ? 'Водитель высадит вас у своего маршрута — дальше пешком до вашей точки Б (★ на карте).'
-    : 'Посадка и высадка — точки вашего запроса.'
+  const invitationNote = (booking: Booking) => {
+    const { from, to } = walkEnds(booking)
+    if (from && to) return 'Водитель заберёт и высадит вас на своём маршруте: пешком от вашей точки А (☆) до посадки и от высадки до точки Б (★).'
+    if (from) return 'Водитель заберёт вас на своём маршруте — дойдите пешком от вашей точки А (☆ на карте) до точки посадки.'
+    if (to) return 'Водитель высадит вас у своего маршрута — дальше пешком до вашей точки Б (★ на карте).'
+    return 'Посадка и высадка — точки вашего запроса.'
+  }
 
   return <>
     <Tabs tab={tab} setTab={setTab} planLabel="Найти поездку" attention={invitations.length} />
@@ -147,6 +168,12 @@ export function PassengerPanel({
         <PointFields keys={keys} points={points} selected={selected} onSelect={setSelected} onChange={setPoint} hubs={hubs} hubIds={hubIds} onHub={setHub} />
         <label className="form-field">{toHub ? 'К какому времени приехать' : 'Когда удобно сесть'} · время Бишкека<input required type="datetime-local" value={time} onChange={(event) => setTime(event.target.value)} /></label>
         <label className="form-field">Сколько мест нужно<input required type="number" min={1} max={8} value={seats} onChange={(event) => setSeats(Number(event.target.value))} /></label>
+        <label className="form-field">Готов дойти пешком до посадки и от высадки<select value={walk} onChange={(event) => setWalk(Number(event.target.value) as WalkMinutes)}>
+          {walkChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+        </select></label>
+        <p className="hint">{walk === 0
+          ? 'Подходящих поездок может быть меньше: водителю придётся заезжать прямо к вам.'
+          : 'Водитель может забрать вас на своём маршруте неподалёку — ему не нужен крюк, и поездок найдётся больше.'}</p>
         <button className="primary" disabled={busy}>{busy ? 'Подождите…' : 'Найти водителей'}</button>
       </form>
 
@@ -163,7 +190,12 @@ export function PassengerPanel({
             <span>Выезд водителя: {formatTime(match.trip.departure_at)}</span>
             {match.trip.arrive_by && <span>Будет у {match.trip.destination_name} к {formatClock(match.trip.arrive_by)}{match.arrival_difference_minutes ? ` — на ${minutesText(match.arrival_difference_minutes)} раньше вашего срока` : ''}</span>}
             {match.quality === 'road_checked' && match.pickup_eta_at
-              ? <span>Заберёт вас ≈ в {formatClock(match.pickup_eta_at)} · объезд водителя +{minutesText(match.detour_minutes ?? 0)}</span>
+              ? <>
+                <span className="walk-line">{walks(match.pickup_walking_minutes)
+                  ? `Пешком до посадки ${minutesText(match.pickup_walking_minutes)} — выйдите в ${leaveAt(match.pickup_eta_at, match.pickup_walking_minutes)}`
+                  : 'Пешком до посадки 0 мин — водитель заберёт из вашей точки А'}</span>
+                <span>Заберёт вас ≈ в {formatClock(match.pickup_eta_at)}{walks(match.pickup_walking_minutes) ? ' на своём маршруте (П на карте)' : ''} · объезд водителя +{minutesText(match.detour_minutes ?? 0)}</span>
+              </>
               : <span>Предварительно: посадка в {Math.round(match.pickup_distance_m)} м от линии маршрута, дорога не проверена</span>}
             <div className="item-actions">
               <button type="button" className="secondary" onClick={() => showMatch(match)}>На карте</button>

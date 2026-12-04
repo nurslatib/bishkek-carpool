@@ -173,8 +173,14 @@ def assess_route(
     dropoff: Point,
     max_detour_minutes: int,
     max_extra_distance_m: float | None = None,
+    baseline: RouteMetrics | None = None,
 ) -> RouteAssessment:
-    baseline = provider.route((origin, destination))
+    """One passenger's ride against the driver's own route.
+
+    ``baseline`` is the driver's route without passengers, if already known.
+    """
+    if baseline is None:
+        baseline = provider.route((origin, destination))
     via = provider.route((origin, pickup, dropoff, destination))
     if baseline is None or via is None:
         return RouteAssessment(compatible=False)

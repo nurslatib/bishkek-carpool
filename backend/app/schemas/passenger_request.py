@@ -25,6 +25,7 @@ class PassengerRequestResponse(BaseModel):
     desired_departure_at: datetime | None = None
     arrive_by: datetime | None = None
     requested_seats: int
+    max_walk_minutes: int = 5
     status: PassengerRequestStatus
     created_at: datetime
 
@@ -40,7 +41,12 @@ class PassengerMatch(BaseModel):
     pickup_time_difference_minutes: float | None = None
     driver_route: RoadRoute | None = None
     shared_route: RoadRoute | None = None
+    # Planned stops: a pickup or dropoff on the driver's route away from the passenger's
+    # own point is a virtual stop the passenger walks to or from (ADR 0009).
+    selected_pickup: Point | None = None
+    pickup_walking_minutes: float | None = None
     selected_dropoff: Point | None = None
+    # The walk from the dropoff to the passenger's own dropoff point.
     walking_minutes: float | None = None
     corridor_m: int | None = None
     # The passenger's active booking or invitation on this trip, if any.

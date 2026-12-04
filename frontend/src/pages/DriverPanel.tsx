@@ -7,7 +7,7 @@ import type { PanelProps, PointKey } from '../components/types'
 import { usePolling } from '../hooks/usePolling'
 import {
   bishkekInputValue, bookingStatusText, formatClock, formatTime, groupReasonText, kmText, minutesText,
-  passengersText, rejectedText, routeText, seatsText, toIsoInstant,
+  passengersText, rejectedText, routeText, seatsText, toIsoInstant, walks,
 } from '../lib/format'
 import { hubName } from '../lib/hubs'
 import { bookingPins, passengerPins, tripPins } from '../lib/pins'
@@ -91,7 +91,7 @@ export function DriverPanel({
       .flatMap((booking) => bookingPins(booking, '✓'))
     const confirmedIds = new Set(incoming.filter((booking) => booking.status === 'confirmed').map((booking) => booking.id))
     const proposed = report?.items.flatMap((match, index) => (match.booking && confirmedIds.has(match.booking.id) ? [] :
-      passengerPins(match.request.id, match.request.pickup, match.selected_dropoff ?? match.request.dropoff, String(index + 1), `пассажир ${index + 1}`))) ?? []
+      passengerPins(match.request.id, match.selected_pickup ?? match.request.pickup, match.selected_dropoff ?? match.request.dropoff, String(index + 1), `пассажир ${index + 1}`))) ?? []
     const picked = report && report.assigned_count + report.confirmed_count > 0
     return {
       pins: [...tripPins(selectedTrip), ...confirmed, ...proposed],
@@ -157,7 +157,7 @@ export function DriverPanel({
 
   async function invite(trip: Trip, match: PassengerMatch) {
     await run(async () => {
-      const booking = await api.invite(trip.id, { passenger_request_id: match.request.id, dropoff: match.selected_dropoff })
+      const booking = await api.invite(trip.id, { passenger_request_id: match.request.id, pickup: match.selected_pickup, dropoff: match.selected_dropoff })
       updateProposal(match.request.id, { id: booking.id, status: booking.status, initiated_by: booking.initiated_by })
       await load()
       setNotice('Приглашение отправлено. Пассажир примет или отклонит его у себя в «Мои поездки».')
@@ -282,7 +282,8 @@ export function DriverPanel({
           <span>Посадка ≈ в {match.pickup_eta_at ? formatClock(match.pickup_eta_at) : '—'} · {match.request.desired_departure_at
             ? `хочет в ${formatClock(match.request.desired_departure_at)}`
             : `успеть к ${formatClock(match.request.arrive_by ?? '')}`}</span>
-          {match.walking_minutes != null && match.walking_minutes >= 0.5 && <span>Высадка у вашего маршрута, дальше пешком {minutesText(match.walking_minutes)}</span>}
+          {walks(match.pickup_walking_minutes) && <span>Посадка на вашем маршруте — пассажир подойдёт пешком за {minutesText(match.pickup_walking_minutes)}</span>}
+          {walks(match.walking_minutes) && <span>Высадка у вашего маршрута, дальше пешком {minutesText(match.walking_minutes)}</span>}
           <div className="item-actions">
             {!isOpen(ref) && <button type="button" className="secondary accept" disabled={busy} onClick={() => invite(selectedTrip, match)}>Пригласить</button>}
             {ref?.status === 'pending' && ref.initiated_by === 'passenger' && <button type="button" className="secondary accept" disabled={busy} onClick={() => confirm(ref)}>Подтвердить заявку</button>}

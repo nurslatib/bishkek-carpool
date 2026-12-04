@@ -64,3 +64,7 @@ details.history[open] summary { margin-bottom: 6px; }
   .map-legend { bottom: 8px; padding: 8px 10px; }
   .sidebar { box-shadow: 0 -10px 28px #16324718; }
 }
+
+/* Virtual stops: a pickup on the driver's route the passenger walks to (ADR 0009). */
+.map-pin.stop { background: #fff; color: #e56b3a; border: 3px dashed #e56b3a; }
+.walk-line { font-weight: 700; color: #2f4e4b; }

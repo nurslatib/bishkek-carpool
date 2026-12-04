@@ -14,12 +14,13 @@ from app.schemas.trip import Point, RouteGeometry, TripResponse
 from app.services.group_planning import (
     BookedRide,
     Candidate,
-    DropoffOption,
+    StopOption,
     fixed_candidate,
     plan_group,
 )
-from app.services.passenger_requests import _local_side, _walking_options
+from app.services.passenger_requests import _local_side
 from app.services.routing import RouteLeg, RouteMetrics, RoutingUnavailable
+from app.services.virtual_stops import stop_options
 
 
 class GridProvider:
@@ -76,7 +77,9 @@ def candidate(
         status=PassengerRequestStatus.ACTIVE,
         created_at=datetime.now(UTC),
     )
-    return Candidate(request, 0, 0, 500, (DropoffOption(request.dropoff, 0),))
+    return Candidate(
+        request, 0, 0, 500, (StopOption(request.pickup, 0),), (StopOption(request.dropoff, 0),)
+    )
 
 
 def test_group_insertion_preserves_order_capacity_eta_and_fixed_destination() -> None:
@@ -126,14 +129,11 @@ def test_pickup_eta_checked_not_driver_departure() -> None:
     passenger = candidate(driver, 8, 9)
     plan = plan_group(driver, baseline, [passenger], provider, 2000, 1)
     assert len(plan.rides) == 1
-    passenger = passenger.__class__(
-        passenger.request.model_copy(
+    passenger = replace(
+        passenger,
+        request=passenger.request.model_copy(
             update={"desired_departure_at": driver.departure_at + timedelta(minutes=30)}
         ),
-        passenger.pickup_distance_m,
-        passenger.dropoff_distance_m,
-        passenger.corridor_m,
-        passenger.dropoffs,
     )
     assert not plan_group(driver, baseline, [passenger], provider, 2000, 1).rides
 
@@ -220,18 +220,76 @@ def test_fixed_rider_pickup_window_applies_only_with_known_time() -> None:
 def test_walking_options_require_foot_route_within_limit() -> None:
     driver = trip()
     request = candidate(driver, 2, 8).request
-    options = _walking_options(
-        request,
-        Point(longitude=7, latitude=0),
-        driver.destination,
+    options = stop_options(
+        request.dropoff,
+        (Point(longitude=7, latitude=0), driver.destination),
         GridProvider(),
         90,
+        walk_to_own=True,
+        avoid=request.pickup,
     )
-    assert {option.point.longitude for option in options} == {7, 8}
     assert {option.point.longitude: option.walking_seconds for option in options} == {
-        7: 60,
         8: 0,
+        7: 60,
     }
+    # The passenger's other end and a zero limit leave only their own point.
+    assert stop_options(
+        request.pickup,
+        (request.dropoff,),
+        GridProvider(),
+        900,
+        walk_to_own=False,
+        avoid=request.dropoff,
+    ) == (StopOption(request.pickup, 0.0),)
+    assert stop_options(
+        request.pickup,
+        (Point(longitude=2, latitude=1),),
+        GridProvider(),
+        0,
+        walk_to_own=False,
+        avoid=request.dropoff,
+    ) == (StopOption(request.pickup, 0.0),)
+
+
+@pytest.mark.parametrize("end", ["pickup", "dropoff"])
+@pytest.mark.parametrize(
+    ("walk_seconds", "virtual"),
+    # The door costs 2 x 120 s of detour: a shorter walk wins, an equal one too.
+    [(200, True), (240, True), (300, False)],
+)
+def test_stop_choice_weighs_detour_twice_the_walk(
+    end: str, walk_seconds: float, virtual: bool
+) -> None:
+    driver = trip()
+    door = Point(longitude=3 if end == "pickup" else 8, latitude=1)
+    on_route = Point(longitude=door.longitude, latitude=0)
+    request = PassengerRequestResponse(
+        id=uuid.uuid4(),
+        passenger_id=uuid.uuid4(),
+        pickup=door if end == "pickup" else Point(longitude=2, latitude=0),
+        dropoff=door if end == "dropoff" else Point(longitude=8, latitude=0),
+        desired_departure_at=driver.departure_at,
+        requested_seats=1,
+        status=PassengerRequestStatus.ACTIVE,
+        created_at=datetime.now(UTC),
+    )
+    own_pickup = StopOption(request.pickup, 0)
+    own_dropoff = StopOption(request.dropoff, 0)
+    walk = StopOption(on_route, walk_seconds)
+    options = (
+        ((own_pickup, walk), (own_dropoff,))
+        if end == "pickup"
+        else ((own_pickup,), (own_dropoff, walk))
+    )
+    provider = GridProvider()
+    baseline = provider.route((driver.origin, driver.destination))
+    plan = plan_group(
+        driver, baseline, [Candidate(request, 0, 0, 500, *options)], provider, 20000, 60
+    )
+    (ride,) = plan.rides
+    chosen = ride.pickup if end == "pickup" else ride.dropoff
+    assert chosen == (walk if virtual else (own_pickup if end == "pickup" else own_dropoff))
+    assert plan.route.duration_s == (600 if virtual else 720)
 
 
 def test_local_side_is_only_defined_away_from_centreline() -> None:

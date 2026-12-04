@@ -9,11 +9,25 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.trip import Trip, TripStatus
-from app.schemas.trip import Point, TripSearchMatch, TripSearchRequest, TripSearchResponse
+from app.schemas.trip import (
+    Point,
+    TripResponse,
+    TripSearchMatch,
+    TripSearchRequest,
+    TripSearchResponse,
+)
+from app.services.group_planning import StopOption, stop_cost
 from app.services.hubs import resolve_end
-from app.services.routing import RoutingProvider, RoutingUnavailable, assess_route, road_route
+from app.services.routing import (
+    RouteAssessment,
+    RoutingProvider,
+    RoutingUnavailable,
+    assess_route,
+    road_route,
+)
 from app.services.trip_plan import confirmed_seats
 from app.services.trips import serialize_trip, trip_projection
+from app.services.virtual_stops import nearest_on_route, stop_options, walk_limit_seconds
 
 
 def geography_point(point: Point):
@@ -39,6 +53,83 @@ def preliminary_route_conditions(pickup: Point, dropoff: Point):
     )
 
 
+class _PickupChooser:
+    """Road-checks one passenger's ride against trips, picking up at their own point
+    or at a virtual stop on the driver's route they walk to (ADR 0009).
+
+    A car router failure propagates as ``RoutingUnavailable``; a foot router failure
+    only turns virtual stops off for the rest of the search.
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        provider: RoutingProvider,
+        walking_provider: RoutingProvider | None,
+        pickup: Point,
+        dropoff: Point,
+        walk_limit_seconds: float,
+    ) -> None:
+        self.db = db
+        self.provider = provider
+        self.walking_provider = walking_provider if walk_limit_seconds > 0 else None
+        self.pickup = pickup
+        self.dropoff = dropoff
+        self.walk_limit_seconds = walk_limit_seconds
+
+    def choose(self, trip: TripResponse) -> tuple[RouteAssessment, StopOption] | None:
+        """The cheapest compatible pickup by ``stop_cost``, or ``None`` if none fits."""
+        baseline = self.provider.route((trip.origin, trip.destination))
+        if baseline is None:
+            return None
+        best = None
+
+        def consider(stop: StopOption) -> None:
+            nonlocal best
+            assessment = assess_route(
+                self.provider,
+                trip.origin,
+                trip.destination,
+                stop.point,
+                self.dropoff,
+                trip.max_detour_minutes,
+                baseline=baseline,
+            )
+            if not assessment.compatible:
+                return
+            if assessment.via is None:
+                raise RoutingUnavailable
+            # Equal cost: the shorter car route, i.e. walking rather than a detour.
+            rank = (
+                stop_cost(assessment.via.duration_s - baseline.duration_s, stop.walking_seconds),
+                assessment.via.duration_s,
+            )
+            if best is None or rank < best[0]:
+                best = (rank, assessment, stop)
+
+        consider(StopOption(self.pickup, 0.0))
+        # A pickup without detour cannot be beaten by any walk.
+        if self.walking_provider is not None and (best is None or best[0][0] > 0):
+            nearest = nearest_on_route(self.db, road_route(baseline).geometry, self.pickup)
+            try:
+                options = stop_options(
+                    self.pickup,
+                    (nearest,),
+                    self.walking_provider,
+                    self.walk_limit_seconds,
+                    walk_to_own=False,
+                    avoid=self.dropoff,
+                )
+            except RoutingUnavailable:
+                self.walking_provider = None
+                options = ()
+            for stop in options[1:]:
+                # Even without any detour this walk costs more than the best so far.
+                if best is None or stop_cost(0, stop.walking_seconds) <= best[0][0]:
+                    consider(stop)
+        return None if best is None else (best[1], best[2])
+
+
 def search_trips(
     db: Session,
     user_id: uuid.UUID,
@@ -46,6 +137,7 @@ def search_trips(
     limit: int,
     offset: int,
     provider: RoutingProvider | None,
+    walking_provider: RoutingProvider | None = None,
 ) -> TripSearchResponse:
     """Trips a passenger can join, in two time modes (ADR 0008).
 
@@ -53,6 +145,8 @@ def search_trips(
     and at most ``MATCHING_ARRIVAL_WINDOW_MINUTES`` earlier, qualify. Otherwise the
     driver's departure and the road-checked pickup time must be within the window
     of the desired pickup time; trips leaving the passenger's pickup hub come first.
+    Road-checked trips may pick the passenger up at a virtual stop (ADR 0009); a hub
+    pickup is never moved.
     """
     now = datetime.now(UTC)
     to_hub = data.arrive_by is not None
@@ -120,6 +214,18 @@ def search_trips(
             .offset(offset)
         )
     )
+    chooser = (
+        None
+        if provider is None
+        else _PickupChooser(
+            db,
+            provider,
+            None if data.pickup_hub_id is not None else walking_provider,
+            pickup_point,
+            dropoff_point,
+            walk_limit_seconds(data.max_walk_minutes),
+        )
+    )
     items = []
     checked_count = 0
     for index, row in enumerate(rows):
@@ -130,19 +236,13 @@ def search_trips(
             departure_difference_minutes=None if to_hub else float(row[7]),
             arrival_difference_minutes=float(row[7]) if to_hub else None,
         )
-        if provider is not None and index < settings.routing_max_checks_per_search:
+        if chooser is not None and index < settings.routing_max_checks_per_search:
             try:
-                assessment = assess_route(
-                    provider,
-                    match.trip.origin,
-                    match.trip.destination,
-                    pickup_point,
-                    dropoff_point,
-                    match.trip.max_detour_minutes,
-                )
-                if not assessment.compatible:
+                chosen = chooser.choose(match.trip)
+                if chosen is None:
                     checked_count += 1
                     continue
+                assessment, pickup_stop = chosen
                 if assessment.baseline is None or assessment.via is None:
                     raise RoutingUnavailable
                 driver_route = road_route(assessment.baseline)
@@ -157,7 +257,7 @@ def search_trips(
                 )
             except RoutingUnavailable:
                 # Stop calling an unavailable provider for the rest of this request.
-                provider = None
+                chooser = None
             else:
                 checked_count += 1
                 # To a hub the deadline is what counts: the detour limit keeps it.
@@ -174,6 +274,8 @@ def search_trips(
                 match.pickup_time_difference_minutes = pickup_difference
                 match.driver_route = driver_route
                 match.shared_route = shared_route
+                match.selected_pickup = pickup_stop.point
+                match.pickup_walking_minutes = pickup_stop.walking_seconds / 60
         if match.quality == "preliminary" and (
             not row[8]
             or (

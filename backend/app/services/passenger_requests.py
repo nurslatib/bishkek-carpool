@@ -21,12 +21,13 @@ from app.schemas.passenger_request import (
     PassengerRequestResponse,
 )
 from app.schemas.trip import Point, TripResponse
-from app.services.group_planning import Candidate, DropoffOption, fixed_candidate, plan_group
+from app.services.group_planning import Candidate, fixed_candidate, plan_group
 from app.services.hubs import resolve_end
 from app.services.notifications import notify
 from app.services.routing import RoutingProvider, RoutingUnavailable, road_route
 from app.services.trip_plan import confirmed_rides
 from app.services.trips import get_trip, point_wkt
+from app.services.virtual_stops import closest_on_line, stop_options, walk_limit_seconds
 
 ACTIVE_BOOKING = (BookingStatus.PENDING, BookingStatus.CONFIRMED)
 
@@ -54,6 +55,7 @@ def serialize_request(row: tuple) -> PassengerRequestResponse:
         desired_departure_at=request.desired_departure_at,
         arrive_by=request.arrive_by,
         requested_seats=request.requested_seats,
+        max_walk_minutes=request.max_walk_minutes,
         status=request.status,
         created_at=request.created_at,
     )
@@ -84,6 +86,7 @@ def create_request(
         desired_departure_at=data.desired_departure_at,
         arrive_by=data.arrive_by,
         requested_seats=data.requested_seats,
+        max_walk_minutes=data.max_walk_minutes,
         status=PassengerRequestStatus.ACTIVE,
     )
     db.add(request)
@@ -158,33 +161,6 @@ def cancel_request(
     return get_request(db, request_id, passenger_id)
 
 
-def _walking_options(
-    request: PassengerRequestResponse,
-    baseline_stop: Point,
-    destination: Point,
-    provider: RoutingProvider,
-    max_seconds: float,
-) -> tuple[DropoffOption, ...]:
-    options = []
-    seen = set()
-    for stop in (baseline_stop, destination, request.dropoff):
-        key = (round(stop.longitude, 6), round(stop.latitude, 6))
-        if key in seen or stop == request.pickup:
-            continue
-        seen.add(key)
-        if stop == request.dropoff:
-            duration = 0.0
-        else:
-            walking = provider.route((stop, request.dropoff))
-            if walking is None:
-                continue
-            road_route(walking)
-            duration = walking.duration_s
-        if duration <= max_seconds:
-            options.append(DropoffOption(stop, duration))
-    return tuple(options)
-
-
 def _local_side(coordinates: list[tuple[float, float]], pickup: Point) -> int:
     """Only an unambiguous local tangent may act as a final tie-breaker."""
     scale = math.cos(math.radians(pickup.latitude))
@@ -254,21 +230,19 @@ def _candidate_rows(
     if trip.origin_hub_id is not None:
         hub_first.append(case((PassengerRequest.pickup_hub_id == trip.origin_hub_id, 0), else_=1))
     geography = cast(line, Geography(geometry_type="LINESTRING", srid=4326))
-    dropoff_point = cast(PassengerRequest.dropoff, Geometry(geometry_type="POINT", srid=4326))
-    # Project in metric UTM zone 43N, then transform back to WGS84 lon/lat.
-    closest = func.ST_Transform(
-        func.ST_ClosestPoint(
-            func.ST_Transform(line, 32643), func.ST_Transform(dropoff_point, 32643)
-        ),
-        4326,
-    )
+    point_geometry = Geometry(geometry_type="POINT", srid=4326)
+    # Candidate virtual stops: the route points nearest to the passenger's own points.
+    to_dropoff = closest_on_line(line, cast(PassengerRequest.dropoff, point_geometry))
+    to_pickup = closest_on_line(line, cast(PassengerRequest.pickup, point_geometry))
     query = (
         request_projection()
         .add_columns(
             func.ST_Distance(PassengerRequest.pickup, geography),
             func.ST_Distance(PassengerRequest.dropoff, geography),
-            func.ST_X(closest),
-            func.ST_Y(closest),
+            func.ST_X(to_dropoff),
+            func.ST_Y(to_dropoff),
+            func.ST_X(to_pickup),
+            func.ST_Y(to_pickup),
         )
         .where(
             PassengerRequest.status == PassengerRequestStatus.ACTIVE,
@@ -360,7 +334,6 @@ def find_passengers(
     free_seats = trip.offered_seats - sum(ride.requested_seats for ride in confirmed)
     candidates: list[Candidate] = []
     processed: set[uuid.UUID] = set()
-    rejected: dict[str, int] = {}
     try:
         for radius in (500, 1000):
             rows = _candidate_rows(
@@ -381,25 +354,36 @@ def find_passengers(
                 if request.id in processed:
                     continue
                 processed.add(request.id)
-                nearest = Point(longitude=row[7], latitude=row[8])
-                options = _walking_options(
-                    request,
-                    nearest,
-                    trip.destination,
+                # A hub is a shared stop: its end is never moved (ADR 0009).
+                walk_limit = walk_limit_seconds(request.max_walk_minutes)
+                pickups = stop_options(
+                    request.pickup,
+                    ()
+                    if request.pickup_hub_id is not None
+                    else (Point(longitude=row[9], latitude=row[10]),),
                     walking_provider,
-                    settings.matching_walking_limit_seconds,
+                    walk_limit,
+                    walk_to_own=False,
+                    avoid=request.dropoff,
                 )
-                if not options:
-                    rejected["walking_limit_or_no_footpath"] = (
-                        rejected.get("walking_limit_or_no_footpath", 0) + 1
-                    )
-                    continue
+                dropoffs = stop_options(
+                    request.dropoff,
+                    ()
+                    if request.dropoff_hub_id is not None
+                    else (Point(longitude=row[7], latitude=row[8]), trip.destination),
+                    walking_provider,
+                    walk_limit,
+                    walk_to_own=True,
+                    avoid=request.pickup,
+                )
                 side = (
                     _local_side(baseline_route.geometry.coordinates, request.pickup)
                     if simple_line
                     else 0
                 )
-                candidates.append(Candidate(request, row[5], row[6], radius, options, side))
+                candidates.append(
+                    Candidate(request, row[5], row[6], radius, pickups, dropoffs, side)
+                )
             plan = plan_group(
                 trip,
                 baseline,
@@ -436,7 +420,6 @@ def find_passengers(
             limit=limit,
             offset=offset,
         )
-    rejected.update(plan.rejected)
     final_route = road_route(plan.route)
     confirmed_ids = {ride.id for ride in confirmed}
     active_bookings = {
@@ -467,6 +450,8 @@ def find_passengers(
                 else abs((pickup_eta - request.desired_departure_at).total_seconds()) / 60,
                 driver_route=baseline_route,
                 shared_route=final_route,
+                selected_pickup=ride.pickup.point,
+                pickup_walking_minutes=ride.pickup.walking_seconds / 60,
                 selected_dropoff=ride.dropoff.point,
                 walking_minutes=ride.dropoff.walking_seconds / 60,
                 corridor_m=ride.candidate.corridor_m,
@@ -484,6 +469,6 @@ def find_passengers(
         corridor_1000=corridor_1000,
         assigned_count=len(items),
         confirmed_count=len(confirmed),
-        rejected=rejected,
+        rejected=plan.rejected,
         max_extra_distance_m=settings.matching_max_extra_distance_m,
     )

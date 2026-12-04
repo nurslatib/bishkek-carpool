@@ -49,6 +49,11 @@ export const minutesText = (minutes: number) => {
   const rounded = Math.max(0, Math.round(minutes))
   return `${rounded} мин`
 }
+/** A walk worth mentioning: shorter ones are the same place for the passenger. */
+export const walks = (minutes: number | null | undefined): minutes is number => minutes != null && minutes >= 0.5
+/** When to leave point A on foot to be at the pickup stop by the car's arrival. */
+export const leaveAt = (pickupEta: string, walkingMinutes: number) =>
+  formatClock(new Date(Date.parse(pickupEta) - Math.ceil(walkingMinutes) * 60_000).toISOString())
 export const kmText = (meters: number) => `${(meters / 1000).toFixed(1).replace('.', ',')} км`
 export const routeText = (route: Route) => `${kmText(route.distance_m)} · ${minutesText(route.duration_seconds / 60)}`
 
@@ -74,7 +79,6 @@ const rejectedLabels: Record<string, string> = {
   constraints_or_no_route: 'не укладываются в объезд, время или места',
   search_budget: 'не успели проверить (лимит расчётов)',
   already_assigned: 'уже подобраны в другой план',
-  walking_limit_or_no_footpath: 'слишком далеко идти от высадки',
   fixed_infeasible: 'подтверждённые пассажиры не помещаются',
 }
 export const rejectedText = (reason: string) => rejectedLabels[reason] || reason

@@ -45,10 +45,11 @@ def search(
     db: Annotated[Session, Depends(get_db)],
     user: Annotated[User, Depends(get_current_user)],
     provider: Annotated[RoutingProvider | None, Depends(get_routing_provider)],
+    walking_provider: Annotated[RoutingProvider | None, Depends(get_walking_provider)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> TripSearchResponse:
-    return search_trips(db, user.id, data, limit, offset, provider)
+    return search_trips(db, user.id, data, limit, offset, provider, walking_provider)
 
 
 @router.get("/{trip_id}/passengers", response_model=PassengerMatchResponse)

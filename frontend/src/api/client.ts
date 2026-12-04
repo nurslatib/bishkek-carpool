@@ -82,6 +82,10 @@ const messages: Record<string, string> = {
   "Dropoff is too far to walk to the passenger's destination": 'От точки высадки слишком далеко идти до цели пассажира.',
   "Walking router is required for a dropoff away from the passenger's destination":
     'Пешеходный маршрутизатор недоступен: высадку в стороне от цели проверить нельзя.',
+  "Pickup is too far to walk from the passenger's start": 'До точки посадки пассажиру идти дольше, чем он готов.',
+  "Walking router is required for a pickup away from the passenger's start":
+    'Пешеходный маршрутизатор недоступен: посадку в стороне от точки пассажира проверить нельзя.',
+  'A stop at a hub cannot be moved': 'Посадку и высадку у вуза нельзя перенести: это общая точка для всех.',
   'Name must contain at least two characters': 'Имя — не короче 2 символов.',
   'Point name must contain at least two characters': 'Название точки — не короче 2 символов.',
   'Value must contain at least two characters': 'Значение — не короче 2 символов.',
@@ -101,6 +105,7 @@ const fields: Record<string, string> = {
   passenger_seats: 'Пассажирских мест', origin_name: 'Откуда', destination_name: 'Куда',
   offered_seats: 'Свободных мест', requested_seats: 'Нужно мест', max_detour_minutes: 'Максимальный объезд',
   departure_at: 'Время отправления', desired_departure_at: 'Желаемое время', arrive_by: 'Время прибытия', longitude: 'Долгота', latitude: 'Широта',
+  max_walk_minutes: 'Готов дойти пешком',
 }
 
 type ValidationIssue = { type?: string; loc?: (string | number)[]; msg?: string; ctx?: Record<string, unknown> }
@@ -116,6 +121,7 @@ function describeIssue(issue: ValidationIssue): string {
     string_too_long: `не длиннее ${ctx.max_length} симв.`,
     greater_than_equal: `не меньше ${ctx.ge}`,
     less_than_equal: `не больше ${ctx.le}`,
+    literal_error: `допустимо ${String(ctx.expected).replace(' or ', ' или ')}`,
   }[issue.type || ''] || 'некорректное значение'
   return field ? `${fields[field]}: ${rule}.` : `Проверьте данные: ${rule}.`
 }

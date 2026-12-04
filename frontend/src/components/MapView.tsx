@@ -3,7 +3,8 @@ import { divIcon, latLngBounds, type DivIcon } from 'leaflet'
 import { MapContainer, Marker, Polygon, Polyline, TileLayer, useMap, useMapEvents } from 'react-leaflet'
 import type { Corridor, Point, Route } from '../types/api'
 
-export type PinKind = 'origin' | 'destination' | 'pickup' | 'dropoff' | 'hub'
+/** `stop` — a virtual stop on the driver's route the passenger walks to (ADR 0009). */
+export type PinKind = 'origin' | 'destination' | 'pickup' | 'dropoff' | 'hub' | 'stop'
 export type MapPin = { id: string; kind: PinKind; point: Point; label: string; title: string; onClick?: () => void }
 /** What a panel wants on the map besides the points being edited. */
 export type MapScene = {

@@ -105,6 +105,9 @@ class RideQuery(BaseModel):
     desired_departure_at: datetime | None = None
     arrive_by: datetime | None = None
     requested_seats: int = Field(default=1, ge=1, le=8)
+    # How long the passenger walks at most to a pickup on the driver's route and from
+    # a dropoff on it (ADR 0009); 0 means the car comes to the passenger's own points.
+    max_walk_minutes: Literal[0, 3, 5] = 5
 
     @model_validator(mode="after")
     def validate_route_and_time(self) -> "RideQuery":
@@ -155,6 +158,10 @@ class TripSearchMatch(BaseModel):
     pickup_time_difference_minutes: float | None = None
     driver_route: RoadRoute | None = None
     shared_route: RoadRoute | None = None
+    # Road-checked only: where the driver picks the passenger up, and the walk there.
+    # A pickup on the driver's route away from the passenger's point is a virtual stop.
+    selected_pickup: Point | None = None
+    pickup_walking_minutes: float | None = None
 
 
 class TripSearchResponse(BaseModel):

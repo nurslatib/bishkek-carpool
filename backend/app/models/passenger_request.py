@@ -3,7 +3,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from geoalchemy2 import Geography
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, SmallInteger, String, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -33,6 +33,9 @@ class PassengerRequest(Base):
             name="passenger_request_arrive_by_iff_hub",
         ),
         Index("ix_passenger_requests_dropoff_hub_arrival", "dropoff_hub_id", "arrive_by"),
+        CheckConstraint(
+            "max_walk_minutes IN (0, 3, 5)", name="passenger_request_walk_minutes_valid"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -54,6 +57,11 @@ class PassengerRequest(Base):
     )
     arrive_by: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     requested_seats: Mapped[int] = mapped_column(nullable=False)
+    # How long the rider walks at most to a pickup on, or from a dropoff on, the
+    # driver's route (ADR 0009); 0 means door to door only.
+    max_walk_minutes: Mapped[int] = mapped_column(
+        SmallInteger, server_default="5", default=5, nullable=False
+    )
     status: Mapped[str] = mapped_column(
         String(16), default=PassengerRequestStatus.ACTIVE, nullable=False
     )

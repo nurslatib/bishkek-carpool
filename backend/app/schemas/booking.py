@@ -24,8 +24,10 @@ class BookingCreateRequest(BaseModel):
 
 class InvitationCreateRequest(BaseModel):
     passenger_request_id: uuid.UUID
-    # A stop on the driver's route from the group proposal; the passenger walks from
-    # it to their own dropoff. Defaults to the passenger's exact dropoff.
+    # Stops on the driver's route from the group proposal (ADR 0009): the passenger
+    # walks to the pickup from their own pickup point and from the dropoff to their
+    # own dropoff point. Each defaults to the passenger's exact point.
+    pickup: Point | None = None
     dropoff: Point | None = None
 
 

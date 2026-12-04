@@ -3,10 +3,15 @@
 The proposal is read-only: accepting a booking still uses the booking workflow.
 Passengers the driver has already accepted are passed as ``fixed`` and must all stay
 in the route; new candidates are inserted around them.
+
+Each passenger may have several pickup and dropoff options: their own point, or a
+virtual stop on the driver's route they walk to or from (ADR 0009). Options are
+compared by ``stop_cost``: a minute of the driver's detour weighs as two minutes of
+the passenger's walk.
 """
 
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -15,9 +20,23 @@ from app.schemas.passenger_request import PassengerRequestResponse
 from app.schemas.trip import Point, TripResponse
 from app.services.routing import RouteMetrics, RoutingProvider, RoutingUnavailable, road_route
 
+# One minute of the driver's detour costs as much as this many minutes of walking.
+DETOUR_WEIGHT = 2
+
+
+def stop_cost(detour_seconds: float, walking_seconds: float) -> int:
+    """Cost of a choice of stops in whole seconds (ADR 0009).
+
+    On equal cost callers prefer the option where the car drives less, so the driver
+    does not leave the main road to save the passenger the same walk.
+    """
+    return round(DETOUR_WEIGHT * detour_seconds + walking_seconds)
+
 
 @dataclass(frozen=True)
-class DropoffOption:
+class StopOption:
+    """Where the car stops for a passenger, and how long the passenger walks there."""
+
     point: Point
     walking_seconds: float
 
@@ -40,12 +59,21 @@ class Candidate:
     pickup_distance_m: float
     dropoff_distance_m: float
     corridor_m: Literal[500, 1000] | None
-    dropoffs: tuple[DropoffOption, ...]
+    pickups: tuple[StopOption, ...]
+    dropoffs: tuple[StopOption, ...]
     side: int = 0  # -1/1 only when the baseline has an unambiguous local direction.
 
 
 def fixed_candidate(ride: BookedRide) -> Candidate:
-    return Candidate(ride, 0.0, 0.0, None, (DropoffOption(ride.dropoff, 0.0),))
+    """An accepted passenger keeps the stops of their booking."""
+    return Candidate(
+        ride,
+        0.0,
+        0.0,
+        None,
+        (StopOption(ride.pickup, 0.0),),
+        (StopOption(ride.dropoff, 0.0),),
+    )
 
 
 @dataclass(frozen=True)
@@ -58,7 +86,9 @@ class Stop:
 @dataclass(frozen=True)
 class PlannedRide:
     candidate: Candidate
-    dropoff: DropoffOption
+    pickup: StopOption
+    dropoff: StopOption
+    # When the car reaches the pickup stop, from the trip's departure.
     pickup_eta_seconds: float
 
 
@@ -144,21 +174,26 @@ class _GreedyInsertion:
         self.route = baseline
         self.checks = 0
 
-    def _insertions(self, candidate: Candidate) -> Iterator[tuple[DropoffOption, tuple[Stop, ...]]]:
-        for option in candidate.dropoffs:
-            for pickup_index in range(len(self.stops) + 1):
-                for dropoff_index in range(pickup_index + 1, len(self.stops) + 2):
-                    new_stops = list(self.stops)
-                    new_stops.insert(
-                        pickup_index, Stop(candidate.request.id, "pickup", candidate.request.pickup)
-                    )
-                    new_stops.insert(
-                        dropoff_index, Stop(candidate.request.id, "dropoff", option.point)
-                    )
-                    yield option, tuple(new_stops)
+    def _insertions(
+        self, candidate: Candidate
+    ) -> Iterator[tuple[StopOption, StopOption, tuple[Stop, ...]]]:
+        request_id = candidate.request.id
+        for pickup in candidate.pickups:
+            for dropoff in candidate.dropoffs:
+                if pickup.point == dropoff.point:
+                    continue
+                for pickup_index in range(len(self.stops) + 1):
+                    for dropoff_index in range(pickup_index + 1, len(self.stops) + 2):
+                        new_stops = list(self.stops)
+                        new_stops.insert(pickup_index, Stop(request_id, "pickup", pickup.point))
+                        new_stops.insert(dropoff_index, Stop(request_id, "dropoff", dropoff.point))
+                        yield pickup, dropoff, tuple(new_stops)
 
     def insert(self, pool: Sequence[Candidate]) -> tuple[list[Candidate], str | None]:
-        """Insert candidates one by one, cheapest whole route first.
+        """Insert candidates one by one, the cheapest by ``stop_cost`` first.
+
+        The cost is the growth of the whole current route plus the candidate's walks;
+        on equal cost the shorter car route wins, i.e. walking rather than a detour.
 
         Returns the candidates left out and the reason they were left out.
         """
@@ -170,7 +205,7 @@ class _GreedyInsertion:
                     **{key: ride.candidate for key, ride in self.rides.items()},
                     candidate.request.id: candidate,
                 }
-                for option, new_stops in self._insertions(candidate):
+                for pickup, dropoff, new_stops in self._insertions(candidate):
                     if self.checks >= self.max_route_checks:
                         break
                     self.checks += 1
@@ -186,8 +221,13 @@ class _GreedyInsertion:
                     if evaluated is None:
                         continue
                     possible_route, pickup_times = evaluated
+                    cost = stop_cost(
+                        possible_route.duration_s - self.route.duration_s,
+                        pickup.walking_seconds + dropoff.walking_seconds,
+                    )
                     # Side is a *last* tiebreaker, never a hard exclusion.
                     rank = (
+                        cost,
                         possible_route.duration_s,
                         possible_route.distance_m,
                         -int(
@@ -200,20 +240,24 @@ class _GreedyInsertion:
                         str(candidate.request.id),
                     )
                     if best is None or rank < best[0]:
-                        best = (rank, candidate, option, new_stops, possible_route, pickup_times)
+                        best = (
+                            rank,
+                            candidate,
+                            pickup,
+                            dropoff,
+                            new_stops,
+                            possible_route,
+                            pickup_times,
+                        )
                 if self.checks >= self.max_route_checks:
                     break
             if best is None:
                 return remaining, "constraints_or_no_route"
-            _, selected, option, self.stops, self.route, pickup_times = best
-            self.rides[selected.request.id] = PlannedRide(
-                selected, option, pickup_times[selected.request.id]
-            )
-            # Re-evaluate existing passengers' ETA on the final insertion route.
+            _, selected, pickup, dropoff, self.stops, self.route, pickup_times = best
+            self.rides[selected.request.id] = PlannedRide(selected, pickup, dropoff, 0.0)
+            # Re-evaluate every passenger's ETA on the final insertion route.
             for request_id, ride in tuple(self.rides.items()):
-                self.rides[request_id] = PlannedRide(
-                    ride.candidate, ride.dropoff, pickup_times[request_id]
-                )
+                self.rides[request_id] = replace(ride, pickup_eta_seconds=pickup_times[request_id])
             remaining = [c for c in remaining if c.request.id != selected.request.id]
             if self.checks >= self.max_route_checks and remaining:
                 return remaining, "search_budget"

@@ -7,7 +7,6 @@ from sqlalchemy import and_, cast, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
-from app.core.config import get_settings
 from app.models.booking import Booking, BookingInitiator, BookingStatus
 from app.models.notification import NotificationKind
 from app.models.passenger_request import PassengerRequest, PassengerRequestStatus
@@ -34,6 +33,7 @@ from app.services.trip_plan import (
     taken_seats,
 )
 from app.services.trips import get_trip, point_wkt, serialize_trip, trip_projection
+from app.services.virtual_stops import walk_limit_seconds
 
 TRIP_CHANGED = "Confirmed passengers of the trip changed meanwhile; retry"
 
@@ -307,11 +307,21 @@ def create_booking(
     return get_booking(db, booking.id, passenger_id)
 
 
-def _check_walk(walking_provider: RoutingProvider | None, start: Point, end: Point) -> None:
+def _check_walk(
+    walking_provider: RoutingProvider | None,
+    start: Point,
+    end: Point,
+    limit_seconds: float,
+    *,
+    pickup: bool,
+) -> None:
+    """A virtual stop must be within the passenger's walking limit (ADR 0009)."""
     if walking_provider is None:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Walking router is required for a dropoff away from the passenger's destination",
+            "Walking router is required for a pickup away from the passenger's start"
+            if pickup
+            else "Walking router is required for a dropoff away from the passenger's destination",
         )
     try:
         walk = walking_provider.route((start, end))
@@ -319,10 +329,12 @@ def _check_walk(walking_provider: RoutingProvider | None, start: Point, end: Poi
             road_route(walk)
     except RoutingUnavailable as exc:
         raise _router_unavailable() from exc
-    if walk is None or walk.duration_s > get_settings().matching_walking_limit_seconds:
+    if walk is None or walk.duration_s > limit_seconds:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "Dropoff is too far to walk to the passenger's destination",
+            "Pickup is too far to walk from the passenger's start"
+            if pickup
+            else "Dropoff is too far to walk to the passenger's destination",
         )
 
 
@@ -364,16 +376,27 @@ def create_invitation(
         raise HTTPException(status.HTTP_409_CONFLICT, "Passenger request is already matched")
     if provider is None:
         raise _router_unavailable()
+    pickup = data.pickup or request.pickup
     dropoff = data.dropoff or request.dropoff
-    if dropoff == request.pickup:
+    if pickup == dropoff:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Pickup and dropoff must differ")
+    # Virtual stops (ADR 0009): never at a hub, always within the passenger's walk.
+    if (pickup != request.pickup and request.pickup_hub_id is not None) or (
+        dropoff != request.dropoff and request.dropoff_hub_id is not None
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "A stop at a hub cannot be moved"
+        )
+    walk_limit = walk_limit_seconds(request.max_walk_minutes)
+    if pickup != request.pickup:
+        _check_walk(walking_provider, request.pickup, pickup, walk_limit, pickup=True)
     if dropoff != request.dropoff:
-        _check_walk(walking_provider, dropoff, request.dropoff)
+        _check_walk(walking_provider, dropoff, request.dropoff, walk_limit, pickup=False)
 
     others = confirmed_rides(db, trip.id)
     invited = BookedRide(
         id=request.id,
-        pickup=request.pickup,
+        pickup=pickup,
         dropoff=dropoff,
         requested_seats=request.requested_seats,
         desired_departure_at=request.desired_departure_at,
@@ -421,7 +444,7 @@ def create_invitation(
         passenger_id=request.passenger_id,
         passenger_request_id=request.id,
         initiated_by=BookingInitiator.DRIVER,
-        pickup=point_wkt(request.pickup),
+        pickup=point_wkt(pickup),
         dropoff=point_wkt(dropoff),
         requested_seats=request.requested_seats,
         status=BookingStatus.PENDING,

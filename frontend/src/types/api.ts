@@ -60,7 +60,11 @@ export type SearchInput = {
   desired_departure_at?: string
   arrive_by?: string
   requested_seats: number
+  /** How long the passenger walks at most to a pickup on, or from a dropoff on, the driver's route. */
+  max_walk_minutes: WalkMinutes
 }
+/** 0 — the car comes to the passenger's own points (ADR 0009). */
+export type WalkMinutes = 0 | 3 | 5
 export type TripMatch = {
   trip: Trip
   pickup_distance_m: number
@@ -77,6 +81,9 @@ export type TripMatch = {
   pickup_time_difference_minutes: number | null
   driver_route: Route | null
   shared_route: Route | null
+  /** Road-checked only: where the driver picks the passenger up; away from point A it is a virtual stop. */
+  selected_pickup: Point | null
+  pickup_walking_minutes: number | null
 }
 export type TripSearchResponse = {
   quality: RouteQuality | 'mixed'
@@ -98,6 +105,7 @@ export type PassengerRequest = {
   desired_departure_at: string | null
   arrive_by: string | null
   requested_seats: number
+  max_walk_minutes: WalkMinutes
   status: PassengerRequestStatus
   created_at: string
 }
@@ -138,7 +146,7 @@ export type Booking = {
   passenger_telegram_username: string | null
 }
 export type BookingInput = { trip_id: string; pickup: Point; dropoff: Point; requested_seats: number }
-export type InvitationInput = { passenger_request_id: string; dropoff?: Point | null }
+export type InvitationInput = { passenger_request_id: string; pickup?: Point | null; dropoff?: Point | null }
 
 export type PassengerMatch = {
   request: PassengerRequest
@@ -151,7 +159,11 @@ export type PassengerMatch = {
   pickup_time_difference_minutes: number | null
   driver_route: Route | null
   shared_route: Route | null
+  /** Planned stops; away from the passenger's own points they walk to the pickup and from the dropoff. */
+  selected_pickup: Point | null
+  pickup_walking_minutes: number | null
   selected_dropoff: Point | null
+  /** The walk from the dropoff to the passenger's point B. */
   walking_minutes: number | null
   corridor_m: number | null
   booking: BookingRef | null
