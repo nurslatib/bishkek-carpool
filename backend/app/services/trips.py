@@ -1,3 +1,4 @@
+import logging
 import uuid
 from datetime import UTC, date, datetime, timedelta
 
@@ -10,14 +11,43 @@ from app.models.booking import Booking, BookingStatus
 from app.models.notification import NotificationKind
 from app.models.trip import Trip, TripStatus
 from app.models.vehicle import Vehicle
-from app.schemas.trip import Point, TripCreateRequest, TripResponse
+from app.schemas.trip import Point, RouteGeometry, TripCreateRequest, TripResponse
 from app.services.hubs import resolve_hub
 from app.services.notifications import notify
-from app.services.routing import RoutingProvider, RoutingUnavailable
+from app.services.routing import RouteMetrics, RoutingProvider, RoutingUnavailable
+
+logger = logging.getLogger(__name__)
 
 
 def point_wkt(point: Point) -> WKTElement:
     return WKTElement(f"POINT({point.longitude} {point.latitude})", srid=4326)
+
+
+def line_wkt(geometry: RouteGeometry) -> WKTElement:
+    points = ", ".join(f"{longitude} {latitude}" for longitude, latitude in geometry.coordinates)
+    return WKTElement(f"LINESTRING({points})", srid=4326)
+
+
+def route_values(route: RouteMetrics | None, now: datetime) -> dict:
+    """The trip's stored road route (ADR 0011); empty without a road answer."""
+    if route is None or route.geometry is None:
+        return {}
+    return {
+        "route": line_wkt(route.geometry),
+        "route_distance_m": route.distance_m,
+        "route_duration_s": route.duration_s,
+        "route_checked_at": now,
+    }
+
+
+def _own_route(provider: RoutingProvider | None, origin: Point, destination: Point):
+    """The driver's route for the index, if the router answers; a trip needs none."""
+    if provider is None:
+        return None
+    try:
+        return provider.route((origin, destination))
+    except RoutingUnavailable:
+        return None
 
 
 def trip_projection():
@@ -81,7 +111,7 @@ def _departure_for(
     destination: Point,
     arrive_by: datetime,
     max_detour_minutes: int,
-) -> datetime:
+) -> tuple[datetime, RouteMetrics]:
     """Latest departure that still reaches the hub by ``arrive_by`` with a full detour.
 
     Every later check keeps the combined route within ``max_detour_minutes`` of the
@@ -89,7 +119,7 @@ def _departure_for(
     """
     route = direct_route(provider, origin, destination)
     latest = arrive_by - timedelta(seconds=route.duration_s, minutes=max_detour_minutes)
-    return latest.replace(second=0, microsecond=0)
+    return latest.replace(second=0, microsecond=0), route
 
 
 def create_trip(
@@ -120,7 +150,7 @@ def create_trip(
         )
     departure_at = data.departure_at
     if data.arrive_by is not None:
-        departure_at = _departure_for(
+        departure_at, route = _departure_for(
             provider, origin, destination, data.arrive_by, data.max_detour_minutes
         )
         if departure_at <= now:
@@ -136,6 +166,8 @@ def create_trip(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Vehicle not found")
     if data.offered_seats > vehicle.passenger_seats:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Too many offered seats")
+    if data.arrive_by is None:
+        route = _own_route(provider, origin, destination)
     trip = Trip(
         driver_id=driver_id,
         vehicle_id=vehicle.id,
@@ -153,6 +185,7 @@ def create_trip(
         schedule_id=schedule_id,
         schedule_date=schedule_date,
         status=TripStatus.ACTIVE,
+        **route_values(route, now),
     )
     db.add(trip)
     db.commit()
@@ -201,3 +234,54 @@ def cancel_trip(db: Session, trip_id: uuid.UUID, user_id: uuid.UUID) -> TripResp
     notify(db, [(id_, passenger, NotificationKind.TRIP_CANCELLED) for id_, passenger in cancelled])
     db.commit()
     return get_trip(db, trip_id, user_id)
+
+
+def fill_routes(
+    db: Session,
+    provider: RoutingProvider | None,
+    *,
+    checked_before: datetime | None = None,
+    limit: int = 20,
+) -> int:
+    """Store the road route of upcoming active trips that have none (ADR 0011).
+
+    With ``checked_before`` also routes computed earlier, e.g. after a road data
+    update. A trip without a road keeps none; the router failing ends the pass.
+    Returns the number of routes stored.
+    """
+    if provider is None:
+        return 0
+    now = datetime.now(UTC)
+    stale = Trip.route.is_(None)
+    if checked_before is not None:
+        stale = stale | (Trip.route_checked_at < checked_before)
+    trips = [
+        serialize_trip(row)
+        for row in db.execute(
+            trip_projection()
+            .where(Trip.status == TripStatus.ACTIVE, Trip.departure_at > now, stale)
+            .order_by(Trip.departure_at, Trip.id)
+            .limit(limit)
+        )
+    ]
+    # No transaction is held while the router answers.
+    db.rollback()
+    stored = 0
+    for trip in trips:
+        try:
+            route = provider.route((trip.origin, trip.destination))
+        except RoutingUnavailable:
+            logger.warning("Road router unavailable: trip routes are filled in later")
+            break
+        values = route_values(route, datetime.now(UTC))
+        if not values:
+            continue
+        db.execute(
+            update(Trip)
+            .where(Trip.id == trip.id, stale)
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        stored += 1
+    return stored

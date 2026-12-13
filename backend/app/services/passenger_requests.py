@@ -23,6 +23,7 @@ from app.schemas.passenger_request import (
 )
 from app.schemas.trip import Point, RoadRoute, TripResponse
 from app.services.group_planning import (
+    CORRIDORS_M,
     BookedRide,
     Candidate,
     GroupPlan,
@@ -34,7 +35,13 @@ from app.services.notifications import notify
 from app.services.routing import RouteMetrics, RoutingProvider, RoutingUnavailable, road_route
 from app.services.trip_plan import held_rides, holds_seats
 from app.services.trips import get_trip, point_wkt
-from app.services.virtual_stops import closest_on_line, stop_options, walk_limit_seconds
+from app.services.virtual_stops import (
+    closest_on_line,
+    stop_options,
+    walk_limit_seconds,
+    walk_pairs,
+    walk_times,
+)
 
 ACTIVE_BOOKING = (BookingStatus.PENDING, BookingStatus.CONFIRMED)
 # The evening run leaves alone a passenger who already rides or is invited this close
@@ -382,7 +389,7 @@ def plan_passengers(
     candidates: list[Candidate] = []
     processed: set[uuid.UUID] = set()
     try:
-        for radius in (500, 1000):
+        for radius in CORRIDORS_M:
             rows = _candidate_rows(
                 db,
                 line,
@@ -397,32 +404,61 @@ def plan_passengers(
                 free_seats,
                 evening,
             )
+            fresh = []
             for row in rows:
                 request = serialize_request(row)
                 if request.id in processed:
                     continue
                 processed.add(request.id)
                 # A hub is a shared stop: its end is never moved (ADR 0009).
+                fresh.append(
+                    (
+                        row,
+                        request,
+                        ()
+                        if request.pickup_hub_id is not None
+                        else (Point(longitude=row[9], latitude=row[10]),),
+                        ()
+                        if request.dropoff_hub_id is not None
+                        else (Point(longitude=row[7], latitude=row[8]), trip.destination),
+                    )
+                )
+            # Every walk of these candidates in one foot request (ADR 0011).
+            walks = walk_times(
+                walking_provider,
+                [
+                    pair
+                    for _, request, pickup_stops, dropoff_stops in fresh
+                    if walk_limit_seconds(request.max_walk_minutes) > 0
+                    for pair in (
+                        *walk_pairs(
+                            request.pickup, pickup_stops, walk_to_own=False, avoid=request.dropoff
+                        ),
+                        *walk_pairs(
+                            request.dropoff, dropoff_stops, walk_to_own=True, avoid=request.pickup
+                        ),
+                    )
+                ],
+            )
+            for row, request, pickup_stops, dropoff_stops in fresh:
                 walk_limit = walk_limit_seconds(request.max_walk_minutes)
                 pickups = stop_options(
                     request.pickup,
-                    ()
-                    if request.pickup_hub_id is not None
-                    else (Point(longitude=row[9], latitude=row[10]),),
+                    pickup_stops,
                     walking_provider,
                     walk_limit,
                     walk_to_own=False,
                     avoid=request.dropoff,
+                    walks=walks,
                 )
                 dropoffs = stop_options(
                     request.dropoff,
-                    ()
-                    if request.dropoff_hub_id is not None
-                    else (Point(longitude=row[7], latitude=row[8]), trip.destination),
+                    dropoff_stops,
                     walking_provider,
                     walk_limit,
                     walk_to_own=True,
                     avoid=request.pickup,
+                    walks=walks,
                 )
                 side = (
                     _local_side(baseline_route.geometry.coordinates, request.pickup)
@@ -442,7 +478,11 @@ def plan_passengers(
                 fixed=fixed,
             )
             planned_seats = sum(ride.candidate.request.requested_seats for ride in plan.rides)
-            if not plan.fixed_ok or planned_seats >= trip.offered_seats or radius == 1000:
+            if (
+                not plan.fixed_ok
+                or planned_seats >= trip.offered_seats
+                or radius == CORRIDORS_M[-1]
+            ):
                 break
     except RoutingUnavailable:
         return PassengerPlan("router_unavailable", baseline, baseline_route, held)

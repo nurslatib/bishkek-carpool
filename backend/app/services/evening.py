@@ -45,7 +45,7 @@ from app.services.passenger_requests import (
 from app.services.routing import RoutingProvider, get_routing_provider, get_walking_provider
 from app.services.schedules import create_rides, due_days, evening_of, local_date, local_moment
 from app.services.trip_plan import held_booking_ids
-from app.services.trips import point_wkt, serialize_trip, trip_projection
+from app.services.trips import fill_routes, point_wkt, serialize_trip, trip_projection
 
 logger = logging.getLogger(__name__)
 
@@ -275,8 +275,9 @@ def expire_invitations(db: Session, now: datetime | None = None) -> int:
 
 
 class EveningScheduler:
-    """Background thread of the API process: expires invitations and starts the
-    evening run once the evening has come (Asia/Bishkek time).
+    """Background thread of the API process: expires invitations, stores the road
+    routes trips were created without (ADR 0011) and starts the evening run once the
+    evening has come (Asia/Bishkek time).
 
     On start it also creates the rides of days whose evening passed while the
     service was down. Several API processes may run it: the run row and the trip
@@ -313,6 +314,8 @@ class EveningScheduler:
     def tick(self, now: datetime) -> None:
         with self._session_factory() as db:
             expire_invitations(db, now)
+        with self._session_factory() as db:
+            fill_routes(db, get_routing_provider())
         run_date = evening_due(now)
         if run_date is None:
             return

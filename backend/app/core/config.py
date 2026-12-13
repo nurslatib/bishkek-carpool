@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     routing_timeout_seconds: float = Field(default=1.5, gt=0, le=10)
     routing_max_checks_per_search: int = Field(default=5, ge=1, le=100)
     routing_max_snap_distance_m: int = Field(default=100, ge=1, le=2000)
+    # Locations per OSRM /table request: osrm-routed's --max-table-size, 100 by default.
+    routing_table_max_coordinates: int = Field(default=100, ge=4, le=10000)
     # Telegram Mini App login and bot notifications (ADR 0007); empty token disables both.
     telegram_bot_token: SecretStr = SecretStr("")
     telegram_init_data_max_age_seconds: int = Field(default=86400, ge=60, le=604800)

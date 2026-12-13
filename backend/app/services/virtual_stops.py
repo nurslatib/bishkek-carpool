@@ -5,7 +5,7 @@ Which option is used is decided by the planner and the search with ``stop_cost``
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -13,7 +13,12 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.schemas.trip import Point, RouteGeometry
 from app.services.group_planning import StopOption
-from app.services.routing import RoutingProvider, road_route
+from app.services.routing import (
+    PointKey,
+    RoutingProvider,
+    leg_durations,
+    point_key,
+)
 
 # Metres for Bishkek: UTM zone 43N.
 METRIC_SRID = 32643
@@ -46,8 +51,32 @@ def nearest_on_route(db: Session, geometry: RouteGeometry, point: Point) -> Poin
     return Point(longitude=longitude, latitude=latitude)
 
 
-def _key(point: Point) -> tuple[float, float]:
-    return (round(point.longitude, 6), round(point.latitude, 6))
+WalkTimes = Mapping[tuple[PointKey, PointKey], float | None]
+
+
+def walk_pairs(
+    own: Point, stops: Sequence[Point], *, walk_to_own: bool, avoid: Point
+) -> list[tuple[Point, Point]]:
+    """The walks ``stop_options`` considers: from ``own`` to each stop, or back.
+
+    ``avoid`` is the passenger's other end: stopping there is no ride.
+    """
+    seen = {point_key(own), point_key(avoid)}
+    pairs = []
+    for stop in stops:
+        if point_key(stop) in seen:
+            continue
+        seen.add(point_key(stop))
+        pairs.append((stop, own) if walk_to_own else (own, stop))
+    return pairs
+
+
+def walk_times(
+    walking_provider: RoutingProvider, pairs: Sequence[tuple[Point, Point]]
+) -> WalkTimes:
+    """Foot times of many walks at once: one table request if the router has it."""
+    durations = leg_durations(walking_provider, pairs)
+    return {(point_key(a), point_key(b)): d for (a, b), d in zip(pairs, durations, strict=True)}
 
 
 def stop_options(
@@ -58,26 +87,23 @@ def stop_options(
     *,
     walk_to_own: bool,
     avoid: Point,
+    walks: WalkTimes | None = None,
 ) -> tuple[StopOption, ...]:
     """The passenger's own point, then every stop within their walking limit.
 
     ``walk_to_own``: the walk ends at the own point (a dropoff) instead of starting
     there (a pickup). ``avoid`` is the passenger's other end: stopping there is no ride.
-    The walk is the foot router's; a stop it cannot reach is left out, a failure of
-    the router raises ``RoutingUnavailable``.
+    The walk is the foot router's, from ``walks`` if already known; a stop it cannot
+    reach is left out, a failure of the router raises ``RoutingUnavailable``.
     """
     options = [StopOption(own, 0.0)]
     if walking_provider is None or max_walking_seconds <= 0:
         return tuple(options)
-    seen = {_key(own), _key(avoid)}
-    for stop in stops:
-        if _key(stop) in seen:
-            continue
-        seen.add(_key(stop))
-        walk = walking_provider.route((stop, own) if walk_to_own else (own, stop))
-        if walk is None:
-            continue
-        road_route(walk)
-        if walk.duration_s <= max_walking_seconds:
-            options.append(StopOption(stop, walk.duration_s))
+    pairs = walk_pairs(own, stops, walk_to_own=walk_to_own, avoid=avoid)
+    if walks is None:
+        walks = walk_times(walking_provider, pairs)
+    for start, end in pairs:
+        duration = walks[(point_key(start), point_key(end))]
+        if duration is not None and duration <= max_walking_seconds:
+            options.append(StopOption(start if walk_to_own else end, duration))
     return tuple(options)

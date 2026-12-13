@@ -8,6 +8,7 @@ from sqlalchemy import (
     CheckConstraint,
     Date,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     String,
@@ -49,6 +50,18 @@ class Trip(Base):
         CheckConstraint(
             "schedule_id IS NULL OR schedule_date IS NOT NULL", name="trips_schedule_has_date"
         ),
+        # The driver's own road route, an index for matching (ADR 0011).
+        CheckConstraint(
+            "(route IS NULL) = (route_distance_m IS NULL)"
+            " AND (route IS NULL) = (route_duration_s IS NULL)"
+            " AND (route IS NULL) = (route_checked_at IS NULL)",
+            name="trip_route_complete",
+        ),
+        CheckConstraint(
+            "route_distance_m IS NULL OR (route_distance_m >= 0 AND route_duration_s >= 0)",
+            name="trip_route_metrics_valid",
+        ),
+        Index("ix_trips_route_gist", "route", postgresql_using="gist"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -91,6 +104,13 @@ class Trip(Base):
         ForeignKey("trip_schedules.id", ondelete="SET NULL", name="trips_schedule_id_fkey"),
     )
     schedule_date: Mapped[date | None] = mapped_column(Date)
+    # Origin to destination without passengers; empty until a router has answered.
+    route: Mapped[object | None] = mapped_column(
+        Geography(geometry_type="LINESTRING", srid=4326, spatial_index=False)
+    )
+    route_distance_m: Mapped[float | None] = mapped_column(Float)
+    route_duration_s: Mapped[float | None] = mapped_column(Float)
+    route_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

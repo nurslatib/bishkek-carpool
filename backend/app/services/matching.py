@@ -3,8 +3,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
-from geoalchemy2 import Geography
-from sqlalchemy import and_, case, cast, func
+from geoalchemy2 import Geography, Geometry
+from sqlalchemy import and_, case, cast, func, or_, true
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -16,18 +16,26 @@ from app.schemas.trip import (
     TripSearchRequest,
     TripSearchResponse,
 )
-from app.services.group_planning import StopOption, stop_cost
+from app.services.group_planning import BOUND_SLACK_SECONDS, CORRIDORS_M, StopOption, stop_cost
 from app.services.hubs import resolve_end
 from app.services.routing import (
     RouteAssessment,
     RoutingProvider,
     RoutingUnavailable,
     assess_route,
+    has_table,
+    point_key,
     road_route,
 )
 from app.services.trip_plan import held_seats
 from app.services.trips import serialize_trip, trip_projection
-from app.services.virtual_stops import nearest_on_route, stop_options, walk_limit_seconds
+from app.services.virtual_stops import (
+    closest_on_line,
+    nearest_on_route,
+    stop_options,
+    walk_limit_seconds,
+    walk_times,
+)
 
 
 def geography_point(point: Point):
@@ -51,6 +59,96 @@ def preliminary_route_conditions(pickup: Point, dropoff: Point):
         direction_similarity
         >= math.cos(math.radians(settings.matching_max_direction_deviation_degrees)),
     )
+
+
+def _point_geometry(point: Point):
+    return func.ST_SetSRID(func.ST_MakePoint(point.longitude, point.latitude), 4326)
+
+
+def route_conditions(pickup: Point, dropoff: Point):
+    """The trip's stored route passes both points within the outer corridor, the
+    pickup first (ADR 0011). On a self-crossing route the order is ambiguous and
+    only the distances count. Not a proof of a ride: the road check decides.
+    """
+    line = cast(Trip.route, Geometry(geometry_type="LINESTRING", srid=4326))
+    corridor = CORRIDORS_M[-1]
+    return and_(
+        Trip.route.is_not(None),
+        func.ST_DWithin(Trip.route, geography_point(pickup), corridor),
+        func.ST_DWithin(Trip.route, geography_point(dropoff), corridor),
+        or_(
+            ~func.ST_IsSimple(line),
+            func.ST_LineLocatePoint(line, _point_geometry(pickup))
+            <= func.ST_LineLocatePoint(line, _point_geometry(dropoff)),
+        ),
+    )
+
+
+def _estimates(
+    trips: list[TripResponse],
+    nearest: list[Point | None],
+    pickup: Point,
+    dropoff: Point,
+    provider: RoutingProvider,
+    walking_provider: RoutingProvider | None,
+    walk_limit: float,
+    desired_departure_at: datetime | None,
+    window_minutes: float,
+) -> list[tuple[int, StopOption | None] | None]:
+    """Matrix estimates of each trip for the passenger (ADR 0011).
+
+    Per trip: ``None`` if even the lower bound of the detour overruns the trip's
+    limit, or the car surely comes too late, at the own pickup and at the virtual
+    stop; otherwise the lower bound of the best ``stop_cost`` and the virtual stop
+    within walking reach, if any. Lengths are left to the road check.
+    """
+    walks = {}
+    if walking_provider is not None and walk_limit > 0:
+        avoid = {point_key(pickup), point_key(dropoff)}
+        try:
+            walks = walk_times(
+                walking_provider,
+                [(pickup, stop) for stop in nearest if stop and point_key(stop) not in avoid],
+            )
+        except RoutingUnavailable:
+            # As in _PickupChooser: without the foot router only the own pickup is left.
+            walks = {}
+    points = {
+        point_key(point): point
+        for trip, stop in zip(trips, nearest, strict=True)
+        for point in (trip.origin, trip.destination, *((stop,) if stop else ()))
+    }
+    points.update({point_key(pickup): pickup, point_key(dropoff): dropoff})
+    index = {key: position for position, key in enumerate(points)}
+    durations = provider.table(list(points.values()), list(points.values())).durations
+
+    def leg(a: Point, b: Point) -> float | None:
+        return durations[index[point_key(a)]][index[point_key(b)]]
+
+    estimates: list[tuple[int, StopOption | None] | None] = []
+    for trip, stop in zip(trips, nearest, strict=True):
+        walk = walks.get((point_key(pickup), point_key(stop))) if stop else None
+        virtual = None if walk is None or walk > walk_limit else StopOption(stop, walk)
+        baseline = leg(trip.origin, trip.destination)
+        best = None
+        for option in (StopOption(pickup, 0.0), *((virtual,) if virtual else ())):
+            parts = (leg(trip.origin, option.point), leg(option.point, dropoff))
+            last = leg(dropoff, trip.destination)
+            if baseline is None or last is None or None in parts:
+                continue
+            detour = sum(parts) + last - baseline - BOUND_SLACK_SECONDS
+            if detour > trip.max_detour_minutes * 60:
+                continue
+            earliest = trip.departure_at + timedelta(seconds=parts[0] - BOUND_SLACK_SECONDS)
+            if (
+                desired_departure_at is not None
+                and (earliest - desired_departure_at).total_seconds() > window_minutes * 60
+            ):
+                continue
+            cost = stop_cost(max(0.0, detour), option.walking_seconds)
+            best = cost if best is None else min(best, cost)
+        estimates.append(None if best is None else (best, virtual))
+    return estimates
 
 
 class _PickupChooser:
@@ -77,8 +175,14 @@ class _PickupChooser:
         self.dropoff = dropoff
         self.walk_limit_seconds = walk_limit_seconds
 
-    def choose(self, trip: TripResponse) -> tuple[RouteAssessment, StopOption] | None:
-        """The cheapest compatible pickup by ``stop_cost``, or ``None`` if none fits."""
+    def choose(
+        self, trip: TripResponse, virtual: StopOption | None = None, *, known: bool = False
+    ) -> tuple[RouteAssessment, StopOption] | None:
+        """The cheapest compatible pickup by ``stop_cost``, or ``None`` if none fits.
+
+        ``known``: the virtual stop and its walk are already known (``virtual``, or
+        ``None`` for none) from the stored route and the foot matrix.
+        """
         baseline = self.provider.route((trip.origin, trip.destination))
         if baseline is None:
             return None
@@ -109,7 +213,12 @@ class _PickupChooser:
 
         consider(StopOption(self.pickup, 0.0))
         # A pickup without detour cannot be beaten by any walk.
-        if self.walking_provider is not None and (best is None or best[0][0] > 0):
+        if known:
+            if virtual is not None and (
+                best is None or stop_cost(0, virtual.walking_seconds) <= best[0][0]
+            ):
+                consider(virtual)
+        elif self.walking_provider is not None and (best is None or best[0][0] > 0):
             nearest = nearest_on_route(self.db, road_route(baseline).geometry, self.pickup)
             try:
                 options = stop_options(
@@ -168,7 +277,18 @@ def search_trips(
     dropoff = geography_point(dropoff_point)
     pickup_distance = func.ST_Distance(Trip.origin, pickup)
     dropoff_distance = func.ST_Distance(Trip.destination, dropoff)
-    endpoint_compatible = and_(*preliminary_route_conditions(pickup_point, dropoff_point))
+    on_route = route_conditions(pickup_point, dropoff_point)
+    # A stored route tells more than the ends: a trip passing by fits, one far off
+    # does not. A trip still without a route is judged by its ends (ADR 0011).
+    compatible = or_(on_route, and_(*preliminary_route_conditions(pickup_point, dropoff_point)))
+    geographic = or_(
+        on_route,
+        and_(Trip.route.is_(None), compatible if provider is None else true()),
+    )
+    nearest_stop = closest_on_line(
+        cast(Trip.route, Geometry(geometry_type="LINESTRING", srid=4326)),
+        _point_geometry(pickup_point),
+    )
     if to_hub:
         time_difference = func.extract("epoch", data.arrive_by - Trip.arrive_by) / 60
         arrival_window = timedelta(minutes=settings.matching_arrival_window_minutes)
@@ -200,35 +320,84 @@ def search_trips(
     rows = list(
         db.execute(
             trip_projection()
-            .add_columns(pickup_distance, dropoff_distance, time_difference, endpoint_compatible)
+            .add_columns(
+                pickup_distance,
+                dropoff_distance,
+                time_difference,
+                compatible,
+                func.ST_X(nearest_stop),
+                func.ST_Y(nearest_stop),
+            )
             .where(
                 Trip.status == TripStatus.ACTIVE,
                 Trip.driver_id != user_id,
                 Trip.departure_at > now,
                 *time_conditions,
                 Trip.offered_seats - held_seats() >= data.requested_seats,
-                *((endpoint_compatible,) if provider is None else ()),
+                geographic,
             )
             .order_by(*ordering, pickup_distance + dropoff_distance, Trip.id)
             .limit(limit)
             .offset(offset)
         )
     )
+    # A hub pickup is never moved (ADR 0009).
+    walking = None if data.pickup_hub_id is not None else walking_provider
+    walk_limit = walk_limit_seconds(data.max_walk_minutes)
     chooser = (
         None
         if provider is None
-        else _PickupChooser(
-            db,
-            provider,
-            None if data.pickup_hub_id is not None else walking_provider,
-            pickup_point,
-            dropoff_point,
-            walk_limit_seconds(data.max_walk_minutes),
-        )
+        else _PickupChooser(db, provider, walking, pickup_point, dropoff_point, walk_limit)
     )
+    budget = settings.routing_max_checks_per_search
+    # Without a matrix the first trips of the page are road-checked, as they come.
+    to_check: dict[int, tuple[StopOption | None, bool]] = {
+        index: (None, False) for index in range(min(budget, len(rows)))
+    }
+    ruled_out: set[int] = set()
+    if chooser is not None and has_table(provider) and rows:
+        try:
+            estimates = _estimates(
+                [serialize_trip(row[:5]) for row in rows],
+                [
+                    None if row[9] is None else Point(longitude=row[9], latitude=row[10])
+                    for row in rows
+                ],
+                pickup_point,
+                dropoff_point,
+                provider,
+                walking,
+                walk_limit,
+                None if to_hub else data.desired_departure_at,
+                settings.matching_time_window_minutes,
+            )
+        except RoutingUnavailable:
+            chooser = None
+        else:
+            # The road checks go to the trips with the best estimates; trips the
+            # matrix rules out are left out without one. A trip without a stored
+            # route has no virtual stop in its estimate: the road check looks for
+            # one, so unless the passenger cannot walk it is only ranked last.
+            def stored(index: int) -> bool:
+                return rows[index][9] is not None
+
+            may_walk = walking is not None and walk_limit > 0
+            ruled_out = {
+                index
+                for index, estimate in enumerate(estimates)
+                if estimate is None and (stored(index) or not may_walk)
+            }
+            ranked = sorted(
+                (math.inf, index, None) if estimate is None else (estimate[0], index, estimate[1])
+                for index, estimate in enumerate(estimates)
+                if index not in ruled_out
+            )
+            to_check = {index: (virtual, stored(index)) for _, index, virtual in ranked[:budget]}
     items = []
-    checked_count = 0
+    checked_count = len(ruled_out)
     for index, row in enumerate(rows):
+        if index in ruled_out:
+            continue
         match = TripSearchMatch(
             trip=serialize_trip(row[:5]),
             pickup_distance_m=row[5],
@@ -236,9 +405,10 @@ def search_trips(
             departure_difference_minutes=None if to_hub else float(row[7]),
             arrival_difference_minutes=float(row[7]) if to_hub else None,
         )
-        if chooser is not None and index < settings.routing_max_checks_per_search:
+        if chooser is not None and index in to_check:
             try:
-                chosen = chooser.choose(match.trip)
+                virtual, known = to_check[index]
+                chosen = chooser.choose(match.trip, virtual, known=known)
                 if chosen is None:
                     checked_count += 1
                     continue
